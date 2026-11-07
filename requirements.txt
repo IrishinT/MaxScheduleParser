@@ -1,0 +1,16 @@
+# Веб-сервер и админка
+fastapi==0.162.1
+opentelemetry-api==1.45.2
+uvicorn[standard]==0.54.0
+python-multipart==0.0.33
+pydantic==2.14.3
+python-dotenv==1.2.4
+
+# Работа с сетью и парсинг Max
+requests==2.34.2
+
+# Интеграция с Google Таблицами
+gspread==6.2.1
+
+# Фоновые периодические задачи
+APScheduler==3.11.3
