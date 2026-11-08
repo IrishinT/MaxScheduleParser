@@ -1,0 +1,24 @@
+# --- Секреты и конфиденциальные данные ---
+.env
+google_credentials.json
+session.json
+
+# --- Виртуальное окружение Python ---
+.venv/
+venv/
+env/
+
+# --- Кэш Python и артефакты сборки ---
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+
+# --- Настройки IDE (например, PyCharm) ---
+.idea/
+.vscode/
+
+# --- Системные файлы (macOS/Windows) ---
+.DS_Store
+Thumbs.db
