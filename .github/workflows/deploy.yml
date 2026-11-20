@@ -1,0 +1,32 @@
+name: Deploy
+
+on:
+  push:
+    branches:
+      - master
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Deploy to server via SSH
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.SSH_HOST }}
+          username: ${{ secrets.SSH_USER }}
+          key: ${{ secrets.SSH_KEY }}
+          port: ${{ secrets.SSH_PORT }}
+          script: |
+            set -e
+            cd ${{ secrets.PROJECT_PATH }}
+            
+            # Подтягиваем свежие коммиты
+            git fetch origin main
+            git reset --hard origin/main
+            
+            # Пересобираем и перезапускаем контейнер
+            docker compose up -d --build
+            
+            # Чистим старые неиспользуемые слои образов
+            docker image prune -f
