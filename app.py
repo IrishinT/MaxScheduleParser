@@ -1,20 +1,25 @@
+# app.py
 import html
+import logging
 import os
 import secrets
 from contextlib import asynccontextmanager
-from typing import Optional
+from typing import Literal, Optional
 from urllib.parse import quote
 
 from dotenv import load_dotenv
-from fastapi import BackgroundTasks, Depends, FastAPI, Form, Header, HTTPException, status
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi import BackgroundTasks, Depends, FastAPI, Form, Header, HTTPException, Request, status
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel
 
-from parser import client
+import calendar_export
 import sync_service
+from parser import client
 
 load_dotenv()
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
 ADMIN_USERNAME = os.getenv("ADMIN_USERNAME", "admin")
 ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "super_secret_password_123")
@@ -54,9 +59,6 @@ def verify_api_key(x_api_key: str = Header(..., alias="X-API-Key")):
     if not secrets.compare_digest(x_api_key, SYNC_API_KEY):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Неверный API-ключ")
     return x_api_key
-
-
-# ───────────────────────── UI ─────────────────────────
 
 PAGE_CSS = """
 :root {
@@ -140,6 +142,21 @@ input[type=text]:focus { border-color: var(--muted); box-shadow: 0 0 0 3px color
 .btn.ghost:hover { background: var(--bg); opacity: 1; }
 
 .actions { display: grid; gap: 8px; }
+
+.list { list-style: none; margin: 0; padding: 0; max-height: 240px; overflow-y: auto; }
+.list li { display: flex; align-items: center; gap: 14px; padding: 6px 0; }
+.list li[hidden] { display: none; }
+.list li span { flex: 1; }
+.list a { color: var(--muted); font-size: 13px; text-decoration: none; }
+.list a:hover { color: var(--text); }
+"""
+
+FILTER_JS = """
+const q = document.getElementById('q');
+q.addEventListener('input', () => {
+    const v = q.value.trim().toLowerCase();
+    document.querySelectorAll('li[data-name]').forEach(li => li.hidden = !li.dataset.name.includes(v));
+});
 """
 
 NOTICES = {
@@ -147,6 +164,22 @@ NOTICES = {
     "started": ("ok", "Синхронизация запущена"),
     "already_running": ("info", "Синхронизация уже выполняется"),
 }
+
+
+def _page(title: str, body: str, head: str = "") -> str:
+    return f"""<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    {head}
+    <title>{title}</title>
+    <style>{PAGE_CSS}</style>
+</head>
+<body>
+{body}
+</body>
+</html>"""
 
 
 def _row(label: str, value: str) -> str:
@@ -164,7 +197,6 @@ def render_panel(status_key: Optional[str], msg: Optional[str]) -> str:
     running = bool(state["is_running"])
     esc = lambda v: html.escape(str(v))
 
-    # уведомление
     notice = ""
     if status_key == "error":
         notice = f'<div class="notice err">{esc(msg or "Не удалось сохранить токен")}</div>'
@@ -172,10 +204,8 @@ def render_panel(status_key: Optional[str], msg: Optional[str]) -> str:
         kind, text = NOTICES[status_key]
         notice = f'<div class="notice {kind}">{text}</div>'
 
-    # токен
     token_status = _status("ok", "Активен") if has_token else _status("err", "Требуется вход")
 
-    # синхронизация
     if running:
         sync_status = _status("run", "Выполняется")
     elif state["last_status"] == "Ошибка":
@@ -198,20 +228,10 @@ def render_panel(status_key: Optional[str], msg: Optional[str]) -> str:
     sync_label = "Синхронизация идёт…" if running else "Синхронизировать сейчас"
     disabled = "disabled" if running else ""
 
-    return f"""<!DOCTYPE html>
-<html lang="ru">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1">
-    {refresh}
-    <title>Расписание</title>
-    <style>{PAGE_CSS}</style>
-</head>
-<body>
-<main>
+    body = f"""<main>
     <header>
         <h1>Расписание</h1>
-        <p>Синхронизация с Google Таблицей</p>
+        <p>Синхронизация с Google Таблицей и календарями</p>
     </header>
 
     {notice}
@@ -243,15 +263,41 @@ def render_panel(status_key: Optional[str], msg: Optional[str]) -> str:
             <form action="/trigger-sync" method="post">
                 <button class="btn" type="submit" {disabled}>{sync_label}</button>
             </form>
+            <a class="btn ghost" href="/calendars">Календари</a>
             {sheet_btn}
         </section>
     </div>
+</main>"""
+
+    return _page("Расписание", body, refresh)
+
+
+def render_calendars(host: str) -> str:
+    host = html.escape(host)
+
+    def block(kind: str, title: str) -> str:
+        items = "".join(
+            f'<li data-name="{html.escape(n.lower())}"><span>{html.escape(n)}</span>'
+            f'<a href="webcal://{host}/calendar/{kind}/{quote(n)}.ics">Подписаться</a>'
+            f'<a href="/calendar/{kind}/{quote(n)}.ics">.ics</a></li>'
+            for n in calendar_export.list_names(kind)
+        ) or "<li>Пока пусто</li>"
+        return f'<section><h2 class="title">{title}</h2><ul class="list">{items}</ul></section>'
+
+    body = f"""<main>
+    <header>
+        <h1>Календари</h1>
+        <p>Подпишитесь, и расписание будет обновляться само</p>
+    </header>
+    <input type="text" id="q" placeholder="Группа или преподаватель" autocomplete="off">
+    <div class="card">
+        {block("groups", "Группы")}
+        {block("teachers", "Преподаватели")}
+    </div>
 </main>
-</body>
-</html>"""
+<script>{FILTER_JS}</script>"""
 
-
-# ───────────────────────── Routes ─────────────────────────
+    return _page("Календари", body)
 
 @app.post("/api/quick-sync")
 def quick_sync(data: QuickSyncRequest, _: str = Depends(verify_api_key)):
@@ -289,3 +335,16 @@ def trigger_sync(background_tasks: BackgroundTasks, _: str = Depends(verify_cred
 
     background_tasks.add_task(sync_service.execute_sync_job)
     return RedirectResponse(url="/?status=started", status_code=303)
+
+
+@app.get("/calendars", response_class=HTMLResponse)
+def calendars_page(request: Request):
+    return render_calendars(request.url.netloc)
+
+
+@app.get("/calendar/{kind}/{name}.ics")
+def calendar_feed(kind: Literal["groups", "teachers"], name: str):
+    path = calendar_export.path_for(kind, name)
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="Календарь не найден")
+    return FileResponse(path, media_type="text/calendar; charset=utf-8")

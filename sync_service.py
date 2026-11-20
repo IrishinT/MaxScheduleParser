@@ -6,6 +6,7 @@ from datetime import datetime
 from apscheduler.schedulers.background import BackgroundScheduler
 from dotenv import load_dotenv
 
+from calendar_export import export_calendars  # <-- 1. Новый импорт
 from parser import collect_schedule_data
 from sheets import smart_update_sheet
 
@@ -42,6 +43,8 @@ def execute_sync_job():
     try:
         log.info("Синхронизация запущена")
         grp_rows, tch_rows, dates = collect_schedule_data(INSTITUTION_ID, weeks_count=SYNC_WEEKS_AHEAD)
+
+        export_calendars(grp_rows, tch_rows, dates)
 
         smart_update_sheet("Расписание групп", HEADERS_GROUPS, grp_rows, dates)
         smart_update_sheet("Расписание преподавателей", HEADERS_TEACHERS, tch_rows, dates)
