@@ -1,16 +1,36 @@
-version: '3.8'
-
 services:
   schedule-sync:
-    build: .
-    container_name: schedule-sync-app
+    build:
+      context: .
+      target: app
     restart: unless-stopped
     ports:
-      - "8000:8000"
+      - "${APP_BIND:-127.0.0.1}:${APP_PORT:-8000}:8000"
     env_file:
-      - .env
+      - path: .env
+        required: false
     environment:
-      - TZ=Europe/Moscow
+      DATA_DIR: /data
+      RADICALE_URL: http://radicale:5232
+      RADICALE_PASSWORD_FILE: /radicale-config/caldav-password
+      RADICALE_PORT: "${RADICALE_PORT:-5232}"
+      SETUP_URL: "${SETUP_URL-http://localhost:${APP_PORT:-8000}}"
     volumes:
-      - ./session.json:/app/session.json
-      - ./google_credentials.json:/app/google_credentials.json:ro
+      - schedule-data:/data
+      - radicale-config:/radicale-config:ro
+
+  radicale:
+    build:
+      context: .
+      target: radicale
+    restart: unless-stopped
+    ports:
+      - "${RADICALE_BIND:-127.0.0.1}:${RADICALE_PORT:-5232}:5232"
+    volumes:
+      - radicale-data:/var/lib/radicale
+      - radicale-config:/radicale-config
+
+volumes:
+  schedule-data:
+  radicale-data:
+  radicale-config:
