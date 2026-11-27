@@ -18,6 +18,9 @@ class BackendLoggingTests(unittest.TestCase):
             with backend_log_file(data_dir):
                 app_log.info("setup#temporary-key", extra={"console_only": True})
                 access_log.info("GET /schedule 200")
+                access_format = '%s - "%s %s HTTP/%s" %d'
+                access_log.info(access_format, "test", "GET", "/admin/import-status", "1.1", 200)
+                access_log.info(access_format, "test", "GET", "/admin/import-status", "1.1", 401)
                 try:
                     raise RuntimeError("ошибка импорта")
                 except RuntimeError:
@@ -26,3 +29,5 @@ class BackendLoggingTests(unittest.TestCase):
         self.assertIn("GET /schedule 200", contents)
         self.assertIn("RuntimeError: ошибка импорта", contents)
         self.assertNotIn("temporary-key", contents)
+        self.assertNotIn("GET /admin/import-status HTTP/1.1\" 200", contents)
+        self.assertIn("GET /admin/import-status HTTP/1.1\" 401", contents)

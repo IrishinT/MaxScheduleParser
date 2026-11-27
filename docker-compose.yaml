@@ -1,9 +1,16 @@
+x-log-rotation: &log-rotation
+  driver: local
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   schedule-sync:
     build:
       context: .
       target: app
     restart: unless-stopped
+    logging: *log-rotation
     ports:
       - "${APP_BIND:-127.0.0.1}:${APP_PORT:-8000}:8000"
     env_file:
@@ -24,6 +31,7 @@ services:
       context: .
       target: radicale
     restart: unless-stopped
+    logging: *log-rotation
     ports:
       - "${RADICALE_BIND:-127.0.0.1}:${RADICALE_PORT:-5232}:5232"
     volumes:
