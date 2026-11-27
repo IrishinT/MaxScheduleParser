@@ -5,7 +5,7 @@ from unittest.mock import patch
 from fastapi import HTTPException
 from starlette.requests import Request
 
-from app import same_origin
+from app import _login_target, same_origin
 
 
 def request(**headers):
@@ -17,6 +17,11 @@ def request(**headers):
 
 
 class RequestOriginTests(unittest.TestCase):
+    def test_login_only_redirects_to_site_pages(self):
+        self.assertEqual(_login_target("/admin?section=integrations"), "/admin?section=integrations")
+        for target in ("//example.org/admin", "https://example.org/admin", "/logout"):
+            self.assertEqual(_login_target(target), "/schedule")
+
     def test_same_origin_browser_survives_host_rewrite(self):
         same_origin(request(origin="https://schedule.example.org", sec_fetch_site="same-origin"))
         same_origin(request(origin="null", sec_fetch_site="same-origin"))

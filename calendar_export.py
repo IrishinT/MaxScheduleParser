@@ -1,8 +1,9 @@
 import hashlib
 import logging
 import re
-from collections import defaultdict
+from collections import defaultdict, deque
 from datetime import datetime, time, timezone
+from time import monotonic
 from xml.etree import ElementTree
 
 import requests
@@ -122,24 +123,40 @@ def _update_calendar(session, path, title, events, exists):
         _request(session, "DELETE", f"{path}{uid.split('@')[0]}.ics")
 
 
-def publish_radicale(semesters):
+def publish_radicale(semesters, report=lambda message: None):
     principal = f"/{CALDAV_USER}/"
     with requests.Session() as session:
         session.auth = (CALDAV_USER, RADICALE_PASSWORD_FILE.read_text(encoding="ascii").strip())
-        # Depth 1 returns the principal and its collections.
-        response = _request(session, "PROPFIND", principal, headers={"Depth": "1"})
+        # Request only the property needed for discovery so listing doesn't read every event.
+        response = _request(
+            session, "PROPFIND", principal,
+            data='<propfind xmlns="DAV:"><prop><resourcetype/></prop></propfind>',
+            headers={"Depth": "1", "Content-Type": "application/xml"},
+        )
         response.raise_for_status()
         existing = {
             href.text.rstrip("/").rsplit("/", 1)[-1]
             for href in ElementTree.fromstring(response.content).iter("{DAV:}href")
             if href.text and re.fullmatch(MANAGED, href.text.rstrip("/").rsplit("/", 1)[-1])
         }
+        calendars = []
         for kind in KINDS:
             for name, events in sorted(calendar_events(semesters, kind).items()):
                 collection = calendar_id(kind, name)
-                title = f"{'Группа' if kind == 'groups' else 'Преподаватель'} · {name}"
-                _update_calendar(session, f"{principal}{collection}/", title, events, collection in existing)
+                title = f"{'Группа' if kind == 'groups' else 'Преподаватель'} {name}"
+                calendars.append((collection, title, events, collection in existing))
                 existing.discard(collection)
         # Keep empty collections so previously configured subscriptions still work.
         for collection in sorted(existing):
-            _update_calendar(session, f"{principal}{collection}/", "", [], True)
+            calendars.append((collection, "", [], True))
+        total = len(calendars)
+        durations = deque(maxlen=10)
+        for index, (collection, title, events, already_exists) in enumerate(calendars):
+            estimate = ""
+            if len(durations) >= 5:
+                remaining = sum(durations) * (total - index) / len(durations)
+                estimate = f" Около {round(remaining / 60)} мин." if remaining >= 60 else " Меньше минуты."
+            report(f"Календари: {index} из {total}.{estimate}")
+            started = monotonic()
+            _update_calendar(session, f"{principal}{collection}/", title, events, already_exists)
+            durations.append(monotonic() - started)

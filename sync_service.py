@@ -1,9 +1,12 @@
 import hashlib
 import logging
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
 import requests
+from gspread.exceptions import APIError, SpreadsheetNotFound
+from google.auth.exceptions import RefreshError
 from apscheduler.schedulers.background import BackgroundScheduler
 
 import sheets
@@ -15,7 +18,7 @@ from settings import INSTITUTION_ID, RADICALE_URL, TZ
 
 log = logging.getLogger(__name__)
 import_lock = threading.Lock()
-publish_lock = threading.Lock()
+publish_locks = {"Radicale": threading.Lock(), "Google Таблицы": threading.Lock()}
 import_state = {"running": False, "message": "", "error": False}
 publish_state = {}
 
@@ -53,8 +56,6 @@ def continue_tstu_import():
             log.log(logging.WARNING if error else logging.INFO, "%s", message)
     finally:
         import_lock.release()
-    if result:
-        publish_saved()
 
 
 def import_semester(semester_id, start, end, sample, link):
@@ -84,46 +85,81 @@ def import_semester(semester_id, start, end, sample, link):
         publish_saved()
 
 
-def publish_saved(force: bool = False):
-    if not publish_lock.acquire(blocking=False):
+def _publish_error(name, exc):
+    if isinstance(exc, SpreadsheetNotFound):
+        return "Таблица не найдена. Проверьте ссылку и доступ сервисного аккаунта."
+    if isinstance(exc, RefreshError):
+        return "Google отклонил ключ сервисного аккаунта."
+    if name == "Google Таблицы" and isinstance(exc, PermissionError):
+        return "Google отказал в доступе. Проверьте право редактирования у сервисного аккаунта."
+    if isinstance(exc, APIError):
+        code = exc.response.status_code
+        if code == 403:
+            return "Google отказал в доступе. Проверьте право редактирования и доступ к Sheets API."
+        if code == 429:
+            return "Google ограничил частоту запросов. Повторим позже."
+        return f"Google Sheets API вернул HTTP {code}. Подробности в журнале."
+    if isinstance(exc, requests.Timeout) or "timed out" in str(exc).lower():
+        return f"{name}: истекло время ожидания ответа. Повторим из локальной базы."
+    if isinstance(exc, requests.ConnectionError):
+        return f"Не удалось подключиться к {name}. Повторим из локальной базы."
+    if isinstance(exc, FileNotFoundError):
+        return "Не найден файл учётных данных. Проверьте настройки интеграции."
+    if isinstance(exc, requests.HTTPError) and exc.response is not None:
+        return f"{name} вернул HTTP {exc.response.status_code}. Подробности в журнале."
+    return "Ошибка выгрузки. Подробности в журнале."
+
+
+def _publish_target(name, publish, semesters, revision, force):
+    lock = publish_locks[name]
+    if not lock.acquire(blocking=False):
         return
     try:
-        semesters = store.list()
-        if not semesters or tstu_import.status():
+        target_revision = revision + (sheets.configuration_revision() if name == "Google Таблицы" else "")
+        if not force and name in publish_state and store.published(name, target_revision):
             return
-        revision = hashlib.sha256("|".join(semester.revision for semester in semesters).encode()).hexdigest()
-        targets = []
-        if RADICALE_URL:
-            targets.append(("Radicale", publish_radicale))
-        if sheets.configured():
-            targets.append(("Google Таблицы", sheets.publish_google))
-        for name, publish in targets:
-            try:
-                target_revision = revision
-                if name == "Google Таблицы":
-                    target_revision += sheets.configuration_revision()
-                first_calendar_check = name == "Radicale" and name not in publish_state
-                if not (force or first_calendar_check) and store.published(name, target_revision):
-                    publish_state[name] = "Актуально"
-                    continue
-                publish_state[name] = "Обновляется…"
-                log.info("Начата выгрузка: %s", name)
-                publish(semesters)
-                store.mark_published(name, target_revision)
-                publish_state[name] = "Актуально"
-                log.info("Выгрузка завершена: %s", name)
-            except Exception:
-                store.clear_publication(name)
-                publish_state[name] = "Ошибка выгрузки. Повторим из локальной базы."
-                log.exception("Не удалось обновить %s", name)
+        if not force and name == "Google Таблицы" and store.published(name, target_revision):
+            publish_state[name] = "Актуально"
+            return
+        publish_state[name] = "Обновляется…"
+        log.info("Начата выгрузка: %s", name)
+        publish(semesters, lambda message: publish_state.update({name: message}))
+        store.mark_published(name, target_revision)
+        publish_state[name] = "Актуально"
+        log.info("Выгрузка завершена: %s", name)
+    except Exception as exc:
+        store.clear_publication(name)
+        publish_state[name] = _publish_error(name, exc)
+        log.exception("Не удалось обновить %s", name)
     finally:
-        publish_lock.release()
+        lock.release()
+
+
+def publish_saved(force: bool = False, target=None):
+    semesters = store.list()
+    if not semesters or tstu_import.status():
+        return
+    revision = hashlib.sha256("|".join(semester.revision for semester in semesters).encode()).hexdigest()
+    targets = []
+    if RADICALE_URL and target in (None, "Radicale"):
+        targets.append(("Radicale", publish_radicale))
+    if sheets.configured() and target in (None, "Google Таблицы"):
+        targets.append(("Google Таблицы", sheets.publish_google))
+    if len(targets) == 1:
+        name, publish = targets[0]
+        _publish_target(name, publish, semesters, revision, force)
+    elif targets:
+        with ThreadPoolExecutor(max_workers=len(targets)) as pool:
+            jobs = [pool.submit(_publish_target, name, publish, semesters, revision, force) for name, publish in targets]
+            for job in jobs:
+                job.result()
 
 
 def start_scheduler():
     logging.getLogger("apscheduler.executors.default").setLevel(logging.WARNING)
     scheduler = BackgroundScheduler(timezone=TZ)
-    scheduler.add_job(publish_saved, "interval", minutes=2, next_run_time=datetime.now(TZ))
+    for target in publish_locks:
+        scheduler.add_job(publish_saved, "interval", minutes=2, next_run_time=datetime.now(TZ), kwargs={"target": target})
     scheduler.add_job(continue_tstu_import, "interval", seconds=1,
                       next_run_time=datetime.now(TZ), coalesce=True)
     scheduler.start()

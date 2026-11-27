@@ -106,19 +106,46 @@ def same_origin(request: Request):
     raise HTTPException(403, "Откройте форму с адреса приложения.")
 
 
+def _valid_admin(credentials):
+    return credentials and _equals(credentials.username, ADMIN_USERNAME) and _equals(credentials.password, admin_password())
+
+
 def verify_credentials(request: Request, credentials: HTTPBasicCredentials | None = Depends(security)):
     if request.method == "POST":
         same_origin(request)
-    if _has_cookie(request) or (
-        credentials and _equals(credentials.username, ADMIN_USERNAME) and _equals(credentials.password, admin_password())
-    ):
+    if _has_cookie(request) or _valid_admin(credentials):
         return
     raise HTTPException(401, "Требуется вход администратора.", headers={"WWW-Authenticate": "Basic"})
 
 
-async def _schedule_access(request: Request, credentials: HTTPBasicCredentials | None = Depends(security)):
-    if not PUBLIC_SCHEDULE:
-        verify_credentials(request, credentials)
+def _request_target(request: Request):
+    return request.url.path + ("?" + request.url.query if request.url.query else "")
+
+
+def _login_redirect(request: Request):
+    return RedirectResponse("/login?" + urlencode({"next": _request_target(request)}), status_code=303)
+
+
+def _login_target(target: str) -> str:
+    try:
+        parsed = urlsplit(target)
+    except ValueError:
+        return "/schedule"
+    if not parsed.scheme and not parsed.netloc and parsed.path in {"/schedule", "/admin", "/admin/schedule", "/calendars"}:
+        return parsed.path + ("?" + parsed.query if parsed.query else "")
+    return "/schedule"
+
+
+def _start_session(request: Request, response: Response):
+    expires = str(int(time.time()) + COOKIE_AGE)
+    response.set_cookie(COOKIE, f"{expires}.{_signature(expires)}", max_age=COOKIE_AGE,
+                        httponly=True, samesite="strict", secure=request.url.scheme == "https")
+    return response
+
+
+def _html(content: str, status_code=200):
+    return HTMLResponse(content, status_code=status_code,
+                        headers={"Cache-Control": "no-store", "Referrer-Policy": "same-origin"})
 
 
 def _admin_redirect(semester_id=None, notice=None, error=False, draft=None, section=None):
@@ -139,7 +166,7 @@ def _admin_redirect(semester_id=None, notice=None, error=False, draft=None, sect
 
 @app.get("/setup", response_class=HTMLResponse)
 def setup_page():
-    return HTMLResponse(web_pages.setup_page(), headers={"Cache-Control": "no-store", "Referrer-Policy": "same-origin"})
+    return _html(web_pages.setup_page())
 
 
 @app.post("/setup")
@@ -147,21 +174,45 @@ def setup_login(request: Request, code: str = Form(...)):
     same_origin(request)
     if time.monotonic() > app.state.setup_expires or not _equals(code, app.state.setup_key):
         raise HTTPException(403, "Ссылка настройки недействительна.")
-    expires = str(int(time.time()) + COOKIE_AGE)
-    response = Response(status_code=204)
-    response.set_cookie(COOKIE, f"{expires}.{_signature(expires)}", max_age=COOKIE_AGE,
-                        httponly=True, samesite="strict", secure=request.url.scheme == "https")
+    return _start_session(request, Response(status_code=204))
+
+
+@app.get("/login", response_class=HTMLResponse)
+def login_page(request: Request, next: str = "/schedule"):
+    target = _login_target(next)
+    if _has_cookie(request):
+        return RedirectResponse(target, status_code=303)
+    return _html(web_pages.login_page(target))
+
+
+@app.post("/login")
+def login(request: Request, username: str = Form(...), password: str = Form(...), next: str = Form("/schedule")):
+    same_origin(request)
+    target = _login_target(next)
+    if not _valid_admin(HTTPBasicCredentials(username=username, password=password)):
+        return _html(web_pages.login_page(target, error=True), status_code=401)
+    return _start_session(request, RedirectResponse(target, status_code=303))
+
+
+@app.post("/logout")
+def logout(request: Request):
+    same_origin(request)
+    response = RedirectResponse("/schedule" if PUBLIC_SCHEDULE else "/login", status_code=303)
+    response.delete_cookie(COOKIE)
     return response
 
 
 @app.get("/", response_class=HTMLResponse)
 def home():
-    return RedirectResponse("/schedule" if PUBLIC_SCHEDULE else "/admin", status_code=303)
+    return RedirectResponse("/schedule", status_code=303)
 
 
 @app.get("/admin", response_class=HTMLResponse)
 def admin_panel(request: Request, semester: int | None = None, new: bool = False, notice: str = "",
-                error: bool = False, _=Depends(verify_credentials)):
+                error: bool = False, credentials: HTTPBasicCredentials | None = Depends(security)):
+    signed_in = _has_cookie(request)
+    if not signed_in and not _valid_admin(credentials):
+        return _login_redirect(request)
     semesters = store.list()
     draft = request.query_params
     if semester:
@@ -172,12 +223,20 @@ def admin_panel(request: Request, semester: int | None = None, new: bool = False
     else:
         selected = default_semester(semesters)
     page = web_pages.admin_page(request, semesters, None if new else selected, notice, error)
-    return HTMLResponse(page, headers={"Cache-Control": "no-store", "Referrer-Policy": "same-origin"})
+    response = _html(page)
+    return response if signed_in else _start_session(request, response)
 
 
 @app.get("/admin/import-status")
-def admin_import_status(_=Depends(verify_credentials)):
+def admin_import_status(request: Request, credentials: HTTPBasicCredentials | None = Depends(security)):
+    if not _has_cookie(request) and not _valid_admin(credentials):
+        raise HTTPException(401, "Требуется вход администратора.")
     return JSONResponse(web_pages.admin_import_state(), headers={"Cache-Control": "no-store"})
+
+
+@app.get("/admin/integrations-status", dependencies=[Depends(verify_credentials)])
+def integrations_status():
+    return JSONResponse(web_pages.integration_statuses(), headers={"Cache-Control": "no-store"})
 
 
 @app.post("/update-link")
@@ -263,8 +322,8 @@ def configure_google(tasks: BackgroundTasks, sheet: str = Form(...),
         sheets.save_config(sheet, contents)
     except ValueError as exc:
         return _admin_redirect(notice=str(exc), error=True, section="integrations")
-    tasks.add_task(sync_service.publish_saved)
-    return _admin_redirect(notice="Настройки Google Таблиц сохранены.", section="integrations")
+    tasks.add_task(sync_service.publish_saved, target="Google Таблицы")
+    return _admin_redirect(notice="Настройки Google Таблиц сохранены. Выгрузка выполняется отдельно.", section="integrations")
 
 
 @app.post("/admin/google/disable")
@@ -291,18 +350,18 @@ def favicon():
 
 
 @app.get("/schedule", response_class=HTMLResponse)
-def public_schedule(semester: int | None = None, entity: str = "", week: date | None = None):
-    if not PUBLIC_SCHEDULE:
-        raise HTTPException(404, "Публичное расписание отключено.")
-    return web_pages.schedule_page(store.list(), semester, entity, week, public=True)
+def public_schedule(request: Request, semester: int | None = None, entity: str = "", week: date | None = None):
+    signed_in = _has_cookie(request)
+    if not PUBLIC_SCHEDULE and not signed_in:
+        return _login_redirect(request)
+    return _html(web_pages.schedule_page(request, store.list(), semester, entity, week, signed_in, _request_target(request)))
 
 
 @app.get("/admin/schedule", response_class=HTMLResponse)
-def admin_schedule(semester: int | None = None, entity: str = "",
-                   week: date | None = None, _=Depends(verify_credentials)):
-    return web_pages.schedule_page(store.list(), semester, entity, week, public=False)
+def admin_schedule(request: Request):
+    return RedirectResponse("/schedule" + ("?" + request.url.query if request.url.query else ""), status_code=303)
 
 
-@app.get("/calendars", response_class=HTMLResponse, dependencies=[Depends(_schedule_access)])
-def calendars_page(request: Request):
-    return web_pages.calendar_page(request, store.list())
+@app.get("/calendars", response_class=HTMLResponse)
+def calendars_page():
+    return RedirectResponse("/schedule#calendar", status_code=303)

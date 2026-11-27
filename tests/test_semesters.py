@@ -65,7 +65,7 @@ class SemesterTests(unittest.TestCase):
         self.assertEqual(store.get(semester_id), before)
         self.assertTrue(import_state["error"])
 
-    def test_university_import_uses_no_max_credentials_and_publishes_saved_semester(self):
+    def test_university_completion_updates_import_status_without_blocking_on_publication(self):
         from sync_service import continue_tstu_import, queue_tstu_import
 
         self.assertTrue(queue_tstu_import(None, START, END))
@@ -74,7 +74,8 @@ class SemesterTests(unittest.TestCase):
             "sync_service.publish_saved",
         ) as publish:
             continue_tstu_import()
-        publish.assert_called_once_with()
+        publish.assert_not_called()
+        self.assertEqual(import_state["message"], "Импорт завершён.")
 
     def test_history_survives_update_and_intersections_are_rejected(self):
         templates = {"groups": [], "teachers": []}
@@ -106,10 +107,19 @@ class SemesterTests(unittest.TestCase):
         teacher.get_all_values.return_value = []
         spreadsheet = Mock()
         spreadsheet.worksheet.side_effect = [group, teacher]
-        with patch("sheets._spreadsheet", return_value=spreadsheet):
+        spreadsheet.batch_update.side_effect = [
+            {"replies": [{"addSheet": {"properties": {"sheetId": 71}}}]},
+            {"replies": [{"addSheet": {"properties": {"sheetId": 72}}}]},
+            {},
+        ]
+        with patch("sheets._spreadsheet", return_value=spreadsheet), patch("sheets.sleep"):
             publish_google([store.get(semester_id)])
-        cells = spreadsheet.batch_update.call_args.args[0]["requests"][1]["updateCells"]
-        first_row = cells["rows"][1]["values"]
-        self.assertEqual(first_row[2]["userEnteredValue"], {"stringValue": "2026-08-26"})
-        self.assertEqual(cells["rows"][2]["values"][6]["userEnteredValue"], {"stringValue": "=Текст"})
-        self.assertEqual(len(cells["rows"]), 5)
+        upload = spreadsheet.values_update.call_args_list[0].kwargs
+        self.assertEqual(upload["params"]["valueInputOption"], "RAW")
+        rows = upload["body"]["values"]
+        self.assertEqual(rows[1][2], "2026-08-26")
+        self.assertEqual(rows[2][6], "=Текст")
+        self.assertEqual(len(rows), 5)
+        updates = spreadsheet.batch_update.call_args.args[0]["requests"]
+        self.assertEqual(updates[1]["copyPaste"]["pasteType"], "PASTE_VALUES")
+        self.assertEqual(updates[-2:], [{"deleteSheet": {"sheetId": 71}}, {"deleteSheet": {"sheetId": 72}}])

@@ -1,9 +1,10 @@
 from datetime import date
 from html import escape
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 import calendar_export
 import admin_theme
+import schedule_theme
 import sheets
 import sync_service
 import tstu_import
@@ -55,15 +56,6 @@ button:disabled { opacity: .55; cursor: default; }
 .chip, .notice { padding: 4px 9px; border-radius: 6px; background: var(--blue-bg); color: var(--blue); }
 .red, .error { background: var(--red-bg); color: var(--red); }
 .notice { padding: 10px 14px; }
-.week { margin: 22px 0 14px; }
-.days { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 250px), 1fr)); gap: 12px; }
-.day { margin: 0; }
-.day h2 { font-size: 16px; }
-.lesson { padding: 10px 0; border-top: 1px solid var(--line); }
-.lesson small, .lesson strong { display: block; }
-.calendar-list { padding: 0; list-style: none; }
-.calendar-list li { padding: 7px 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
-.calendar-list a { margin-right: 6px; }
 code { overflow-wrap: anywhere; }
 """
 
@@ -72,18 +64,43 @@ def e(value) -> str:
     return escape(str(value), quote=True)
 
 
-def page(title, body, refresh=False, narrow=False, sidebar=""):
+ADMIN_SECTIONS = {"import": "Импорт", "semesters": "Семестры", "integrations": "Интеграции"}
+
+
+def site_navigation(active, signed_in, login_next):
+    links = []
+    if PUBLIC_SCHEDULE or signed_in:
+        links.append(("schedule", "/schedule", "Расписание"))
+    if signed_in:
+        links.extend((key, f"/admin?section={key}", label) for key, label in ADMIN_SECTIONS.items())
+        account = '<form action="/logout" method="post"><button class="quiet">Выйти</button></form>'
+    elif active != "login":
+        login_url = "/login?" + urlencode({"next": login_next})
+        account = f'<a class="button quiet" href="{e(login_url)}">Войти</a>'
+    else:
+        account = ""
+    navigation = "".join(
+        f'<a href="{e(url)}" {"aria-current=page" if key == active else ""}>{label}</a>'
+        for key, url, label in links
+    )
+    home = "/schedule" if PUBLIC_SCHEDULE or signed_in else "/login"
+    return f"""<div class="site-top"><div class="site-top-inner">
+<a class="site-brand" href="{home}"><img src="/favicon.png" width="34" height="34" alt="">Расписание ТвГТУ</a>
+<nav class="site-nav" aria-label="Разделы сайта">{navigation}</nav>
+{account}
+</div></div>"""
+
+
+def page(title, body, *, active, signed_in=False, refresh=False, narrow=False, login_next="/schedule", styles=""):
     refresh_tag = '<meta http-equiv="refresh" content="4">' if refresh else ""
     width = ' class="narrow"' if narrow else ""
-    layout = f'<body class="admin"><div class="admin-shell">{sidebar}<main>{body}</main></div></body>' if sidebar else (
-        f'<body><main{width}>{body}</main></body>'
-    )
+    navigation = site_navigation(active, signed_in, login_next)
     return f"""<!doctype html>
 <html lang="ru">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <link rel="icon" type="image/png" sizes="48x48" href="/favicon.png">
-{refresh_tag}<title>{e(title)}</title><style>{CSS}{admin_theme.CSS if sidebar else ""}</style></head>
-{layout}
+{refresh_tag}<title>{e(title)}</title><style>{CSS}{admin_theme.CSS}{styles}</style></head>
+<body class="site">{navigation}<main{width}>{body}</main></body>
 </html>"""
 
 
@@ -91,7 +108,7 @@ def setup_page():
     return page("Вход в панель", """
 <header><h1>Вход в панель</h1></header>
 <p id="setup-status">Открываем настройки…</p>
-<p><a href="/admin">Войти с паролем</a></p>
+<p><a class="button quiet" href="/login?next=/admin">Войти с паролем</a></p>
 <script>
 const code = location.hash.slice(1);
 history.replaceState(null, "", location.pathname);
@@ -107,7 +124,23 @@ if (code) {
     status.textContent = "Откройте ссылку из журнала запуска или войдите с паролем.";
 }
 </script>
-""", narrow=True)
+""", active="login", narrow=True)
+
+
+def login_page(target: str, error=False):
+    notice = '<p class="notice error" role="alert">Неверный логин или пароль.</p>' if error else ""
+    return page("Вход", f"""
+<header><h1>Вход</h1></header>
+<section class="card">
+    {notice}
+    <form method="post" action="/login">
+        <input type="hidden" name="next" value="{e(target)}">
+        <label class="field">Логин<input name="username" autocomplete="username" required></label>
+        <label class="field">Пароль<input name="password" type="password" autocomplete="current-password" required></label>
+        <button>Войти</button>
+    </form>
+</section>
+""", active="login", narrow=True)
 
 
 def admin_import_state():
@@ -132,26 +165,17 @@ def admin_import_state():
 
 
 def admin_page(request, semesters, selected, notice, error):
-    sections = {"import": "Импорт", "semesters": "Семестры", "integrations": "Интеграции"}
+    sections = ADMIN_SECTIONS
     section = request.query_params.get("section", "import")
     if section not in sections:
         section = "import"
-    nav = "".join(
-        f'<a href="/admin?section={key}" {"aria-current=page" if key == section else ""}>{label}</a>'
-        for key, label in sections.items()
-    )
-    sidebar = f"""<aside class="admin-sidebar">
-<div class="admin-brand"><img class="admin-symbol" src="/favicon.png" width="34" height="34" alt="">Расписание ТвГТУ</div>
-<nav class="admin-nav" aria-label="Разделы управления">{nav}</nav></aside>"""
     state = admin_import_state()
     saved_token = bool(client.session_data.get("auth_token"))
-    google = sheets.configured()
     links = "".join(
         f'<li class="bar"><strong>{e(item.label)}</strong>'
         f'<a class="button quiet" href="/admin?semester={item.id}">Обновить расписание</a></li>'
         for item in semesters
     )
-    schedule_query = f'?semester={selected.id}' if selected else ""
     updated = ""
     if selected:
         stamp = date.fromisoformat(selected.updated_at[:10])
@@ -162,24 +186,6 @@ def admin_page(request, semesters, selected, notice, error):
           <div class="metric"><dt>Источник</dt><dd>{source}</dd></div>{sample_card}
         </dl>"""
     displayed = f'<p class="notice{" error" if error else ""}" role="status">{e(notice)}</p>' if notice else ""
-    caldav = sync_service.publish_state.get("Radicale", "Ожидает импорта") if RADICALE_URL else "Отключён"
-    google_status = sync_service.publish_state.get("Google Таблицы", "Ожидает выгрузки") if google else "Отключён"
-    caldav_password = ""
-    if RADICALE_URL:
-        try:
-            caldav_password = RADICALE_PASSWORD_FILE.read_text(encoding="ascii").strip()
-        except OSError:
-            pass
-    caldav_connection = (
-        f'<dl class="connection"><dt>Сервер</dt><dd><code>{e(caldav_root(request))}/</code></dd>'
-        f'<dt>Логин</dt><dd><code>{calendar_export.CALDAV_USER}</code></dd>'
-        f'<dt>Пароль</dt><dd><code>{e(caldav_password)}</code></dd></dl>'
-        if caldav_password else ""
-    )
-    disable_google = (
-        '<form action="/admin/google/disable" method="post"><button class="quiet">Отключить Google Таблицы</button></form>'
-        if google else ""
-    )
     endpoint = str(request.base_url).rstrip("/") + "/api/quick-sync"
     start = request.query_params.get("draft_start", selected.start if selected else "")
     end = request.query_params.get("draft_end", selected.end if selected else "")
@@ -192,8 +198,7 @@ def admin_page(request, semesters, selected, notice, error):
         title = "Обновление семестра" if selected else "Новый семестр"
         header_link = '<a class="button quiet" href="/admin?section=semesters">К списку семестров</a>'
     else:
-        schedule_path = "/schedule" if PUBLIC_SCHEDULE else "/admin/schedule"
-        header_link = f'<a class="button quiet" href="{schedule_path}{schedule_query}">Открыть расписание ↗</a>'
+        header_link = ""
     header = f"""
 <header class="bar"><h1>{title}</h1>{header_link}</header>
 {displayed}
@@ -205,7 +210,7 @@ def admin_page(request, semesters, selected, notice, error):
     <p class="muted">Новый период можно добавить, как только вуз опубликует его расписание. Даты разных семестров не должны пересекаться.</p>
     {f'<ul class="term-list">{links}</ul>' if links else '<p class="muted">Семестры появятся здесь после загрузки расписания.</p>'}
 </section>"""
-        return page(sections[section], header + body, sidebar=sidebar)
+        return page(title, header + body, active=section, signed_in=True)
     if section == "import":
         amount = f'max="{state["total"]}" value="{state["completed"]}"' if state["total"] else ""
         percentage = f'{state["completed"] * 100 // state["total"]}%' if state["total"] else ""
@@ -276,33 +281,76 @@ def admin_page(request, semesters, selected, notice, error):
     </div>
 </section>
 <script>{admin_theme.POLL}</script>"""
-        return page(title, header + body, sidebar=sidebar)
-    body = f"""
-<div class="cards">
-<section class="card">
-    <h2>Radicale</h2>
-    <p class="state-pill">{e(caldav)}</p>
-    {'<p><a class="button quiet" href="/calendars">Открыть календари</a></p>' if RADICALE_URL else ""}
-    {f'<details><summary>Подключение CalDAV</summary>{caldav_connection}</details>' if caldav_connection else ""}
-</section>
-<section class="card">
-    <h2>Google Таблицы</h2>
-    <p class="state-pill">{e(google_status)}</p>
-    <details>
-        <summary>Настроить Google Таблицы</summary>
-        <p class="muted">Предоставьте сервисному аккаунту доступ редактора к таблице и загрузите его JSON-ключ.</p>
+        return page(title, header + body, active=section, signed_in=True)
+    return page(title, header + integrations_cards(request), active=section, signed_in=True)
+
+
+def _caldav_field(field, label, value, is_password=False):
+    input_id = f"caldav-{field}"
+    return f"""
+<div class="field">
+    <label for="{input_id}">{label}</label>
+    <div class="key-field">
+        <input id="{input_id}" type="{'password' if is_password else 'text'}" readonly value="{e(value)}"
+               autocomplete="off" spellcheck="false">
+        <button class="quiet" type="button" data-copy="{input_id}" aria-label="Скопировать: {label.lower()}">Скопировать</button>
+    </div>
+</div>"""
+
+
+def integration_statuses():
+    return {
+        "radicale": sync_service.publish_state.get("Radicale", "Ожидает выгрузки") if RADICALE_URL else "Отключён",
+        "google": sync_service.publish_state.get("Google Таблицы", "Ожидает выгрузки") if sheets.configured() else "Отключены",
+    }
+
+
+def integrations_cards(request):
+    statuses = integration_statuses()
+    google = sheets.configured()
+    saved_sheet = sheets.saved_sheet_id()
+    saved_notice = '<p class="muted">Настройки сохранены. Для повторной выгрузки ключ загружать заново не нужно.</p>' if saved_sheet else ""
+    connection = ""
+    if RADICALE_URL:
+        server = caldav_root(request)
+        try:
+            password = RADICALE_PASSWORD_FILE.read_text(encoding="ascii").strip()
+        except OSError:
+            password = ""
+        connection = (
+            _caldav_field("server", "Адрес сервера", f"{server}/")
+            + _caldav_field("login", "Логин", calendar_export.CALDAV_USER)
+            + (_caldav_field("password", "Пароль", password, is_password=True) if password else
+               '<p class="muted">Пароль CalDAV пока недоступен.</p>')
+        )
+        if urlsplit(server).hostname in {"localhost", "127.0.0.1", "::1"}:
+            connection += '<p class="muted">Этот адрес доступен только на компьютере, где запущен Radicale.</p>'
+    disable = ('<form action="/admin/google/disable" method="post">'
+               '<button class="danger">Отключить Google Таблицы</button></form>') if google else ""
+    return f"""
+<div class="cards integration-cards">
+    <section class="card">
+        <h2>Radicale</h2><p class="state-pill" id="radicale-status" role="status">{e(statuses["radicale"])}</p>
+        <p class="muted">Используйте эти данные при добавлении аккаунта CalDAV в календарном приложении.</p>
+        {connection}
+        {'<p><a class="button quiet" href="/schedule#calendar">Календарь расписания</a></p>' if RADICALE_URL else ""}
+        <p id="copy-feedback" class="copy-feedback" role="status"></p>
+    </section>
+    <section class="card">
+        <h2>Google Таблицы</h2><p class="state-pill" id="google-status" role="status">{e(statuses["google"])}</p>
+        {saved_notice}
+        <p class="muted">Дайте сервисному аккаунту право редактировать таблицу, затем загрузите его JSON-ключ.</p>
         <form action="/admin/google" method="post" enctype="multipart/form-data">
-            <label class="field">Ссылка на таблицу или ID<input name="sheet" required></label>
+            <label class="field">Ссылка на таблицу или ID<input name="sheet" value="{e(saved_sheet)}" required></label>
             <label class="field">JSON-ключ<input type="file" name="credentials" accept=".json,application/json" required></label>
             <button>Сохранить и выгрузить</button>
         </form>
-        {disable_google}
-    </details>
-</section>
+        {disable}
+    </section>
 </div>
 <form action="/admin/publish" method="post"><button class="quiet">Повторить выгрузку из базы</button></form>
+<script>{admin_theme.COPY_FIELDS}{admin_theme.INTEGRATIONS_POLL}</script>
 """
-    return page(sections[section], header + body, sidebar=sidebar)
 
 
 def _query(path, semester_id, entity="", week=None):
@@ -314,23 +362,66 @@ def _query(path, semester_id, entity="", week=None):
     return f"{path}?{urlencode(data)}"
 
 
-def schedule_page(semesters, semester_id, entity, week, public):
+WEEKDAYS = ("Понедельник", "Вторник", "Среда", "Четверг", "Пятница", "Суббота", "Воскресенье")
+LESSON_KINDS = {"лекц": "lecture", "практи": "practice", "лаборатор": "lab", "экзам": "exam",
+                "зачёт": "exam", "зачет": "exam", "семинар": "seminar"}
+
+
+def _lesson_card(row, kind):
+    _, _, _, _, slot, span, subject, lesson_type, other, room, _ = row
+    badge_kind = next((style for key, style in LESSON_KINDS.items() if key in (lesson_type or "").casefold()), "other")
+    badge = f'<span class="lesson-tag" data-kind="{badge_kind}">{e(lesson_type)}</span>' if lesson_type else ""
+    number = f'<small>{e(slot)} пара</small>' if slot else ""
+    fields = "".join(
+        f'<div><dt>{label}</dt><dd>{e(value)}</dd></div>'
+        for label, value in (("Преподаватель" if kind == "groups" else "Группа", other), ("Аудитория", room)) if value
+    )
+    metadata = f'<dl class="lesson-meta">{fields}</dl>' if fields else ""
+    return f"""<article class="card schedule-lesson">
+<div><strong class="lesson-time">{e(span or 'Время не указано')}</strong>{number}</div>
+<div>{badge}<h3 class="lesson-subject">{e(subject or 'Занятие')}</h3></div>{metadata}
+</article>"""
+
+
+def _calendar_dialog(request, kind, name, signed_in):
+    collection = calendar_export.calendar_id(kind, name)
+    url = f"{caldav_root(request)}/{calendar_export.CALDAV_USER}/{collection}/"
+    credentials = '<p><a href="/admin?section=integrations">Логин и пароль CalDAV</a></p>' if signed_in else ""
+    return f"""
+<dialog id="schedule-calendar" class="card schedule-dialog" aria-labelledby="calendar-title">
+    <form method="dialog" class="bar"><h2 id="calendar-title">Подключить календарь</h2><button class="quiet">Закрыть</button></form>
+    <p><strong>{e(name)}</strong></p>
+    <p class="muted">Добавьте этот адрес в календарном приложении как календарь CalDAV.</p>
+    {_caldav_field("collection", "Адрес календаря", url)}
+    {credentials}
+    <p id="copy-feedback" class="copy-feedback" role="status"></p>
+</dialog>
+<script>{admin_theme.COPY_FIELDS}{schedule_theme.CALENDAR}</script>"""
+
+
+def schedule_page(request, semesters, semester_id, entity, week, signed_in, login_next="/schedule"):
     selected = next((item for item in semesters if item.id == semester_id), None) or default_semester(semesters)
-    header = '<header class="bar"><h1>Расписание</h1>'
-    header += '<nav class="row"><a href="/calendars">Календари</a><a href="/admin">Управление</a></nav></header>'
+    header = '<header><h1>Расписание</h1></header>'
     if not selected:
         loading = bool(tstu_import.status())
         message = ("Расписание загружается с сайта ТвГТУ. Первые группы появятся здесь по мере загрузки."
                    if loading else "Расписание появится после импорта семестра.")
-        return page("Расписание", header + f'<p class="card">{message}</p>', refresh=loading)
-    if tstu_import.status(selected.id):
-        header += '<p class="notice">Импорт продолжается. Здесь уже доступны загруженные группы.</p>'
+        return page("Расписание", header + f'<p class="card">{message}</p>', active="schedule",
+                    signed_in=signed_in, refresh=loading, login_next=login_next)
+    progress = ('<p class="notice">Импорт продолжается. Здесь уже доступны загруженные группы.</p>'
+                if tstu_import.status(selected.id) else "")
 
     entries = {kind: selected.names(kind) for kind in KINDS}
     kind, _, name = entity.partition(":")
     if kind not in entries or name not in entries[kind]:
         kind, name = next(((key, names[0]) for key, names in entries.items() if names), ("groups", ""))
     entity = f"{kind}:{name}" if name else ""
+    calendar_button = ""
+    calendar_dialog = ""
+    if name and RADICALE_URL:
+        calendar_button = '<button class="quiet" type="button" id="open-calendar">Подключить календарь</button>'
+        calendar_dialog = _calendar_dialog(request, kind, name, signed_in)
+    header = f'<header class="bar"><h1>Расписание</h1>{calendar_button}</header>{progress}'
     options = "".join(
         f'<optgroup label="{label}">' + "".join(
             f'<option value="{e(key + ":" + item)}" {"selected" if key == kind and item == name else ""}>'
@@ -344,15 +435,20 @@ def schedule_page(semesters, semester_id, entity, week, public):
     )
     week = monday(min(selected.end, max(selected.start, week or today())))
     start, end = monday(selected.start), monday(selected.end)
-    path = "/schedule" if public else "/admin/schedule"
+    path = "/schedule"
     previous = f'<a class="button quiet" href="{e(_query(path, selected.id, entity, week - WEEK))}">← Предыдущая</a>' if week > start else ""
     following = f'<a class="button quiet" href="{e(_query(path, selected.id, entity, week + WEEK))}">Следующая →</a>' if week < end else ""
     filters = f"""
-<form class="card" action="{path}">
-<div class="fields">
+<form class="card schedule-filter" id="schedule-filters" action="{path}">
+<div class="fields schedule-filter-fields">
     <label class="field">Семестр<select name="semester">{term_options}</select></label>
-    <label class="field">Группа или преподаватель<select name="entity">{options}</select></label>
-    <label class="field">Дата в нужной неделе<input type="date" name="week" value="{max(week, selected.start)}"></label>
+    <label class="field" id="entity-fallback">Группа или преподаватель<select name="entity">{options}</select></label>
+    <div class="field schedule-search" id="entity-search" hidden>
+        <label for="entity-query">Поиск группы или преподавателя</label>
+        <input type="search" id="entity-query" placeholder="Введите группу или фамилию" autocomplete="off"
+               role="combobox" aria-expanded="false" aria-controls="entity-results" aria-autocomplete="list">
+        <ul id="entity-results" class="schedule-results" role="listbox" aria-label="Результаты поиска" hidden></ul>
+    </div>
 </div>
 <div class="row"><button>Показать</button></div>
 </form>
@@ -363,20 +459,24 @@ def schedule_page(semesters, semester_id, entity, week, public):
     for row in selected.rows(kind, week, visible_end, name):
         days.setdefault(row[2], []).append(row)
     sections = []
-    for when, rows in days.items():
-        lessons = []
-        for _, _, _, _, slot, span, subject, lesson_type, other, room, _ in rows:
-            duration = ", ".join(str(value) for value in (f"{slot} пара" if slot else "", span) if value)
-            info = ", ".join(value for value in (lesson_type, other, room) if value)
-            lessons.append(f'<div class="lesson"><small>{e(duration)}</small><strong>{e(subject)}</strong><small>{e(info)}</small></div>')
-        sections.append(f'<section class="day card"><h2>{e(rows[0][3])}, {date.fromisoformat(when):%d.%m}</h2>{"".join(lessons)}</section>')
-    results = "".join(sections) or '<p class="card">На этой неделе занятий нет.</p>'
-    red = " red" if color == COLORS[0] else ""
+    for index, label in enumerate(WEEKDAYS):
+        day = week + index * DAY
+        lessons = "".join(_lesson_card(row, kind) for row in days.get(day.isoformat(), []))
+        empty_label = "Занятий нет" if selected.start <= day <= selected.end else "Вне семестра"
+        content = f'<div class="schedule-lessons">{lessons}</div>' if lessons else (
+            f'<div class="schedule-day-empty"><p class="muted">{empty_label}</p></div>')
+        sections.append(f'''<section class="schedule-day">
+<div class="schedule-day-head"><h2>{label}</h2><time datetime="{day}">{day:%d.%m}</time></div>{content}</section>''')
+    palette = "red" if color == COLORS[0] else "blue"
     return page("Расписание", header + filters + f"""
-<div class="bar week">
-    <h2>{max(week, selected.start):%d.%m} – {visible_end:%d.%m.%Y} <span class="chip{red}">{color} неделя</span></h2>
+<section class="schedule-board" data-week="{palette}" aria-label="{color.capitalize()} неделя">
+<div class="bar schedule-week">
+    <h2>С {max(week, selected.start):%d.%m} по {visible_end:%d.%m.%Y}</h2>
     <nav class="row" aria-label="Недели">{previous}{following}</nav>
-</div><div class="days">{results}</div>""")
+</div><div class="schedule-days">{''.join(sections)}</div>
+</section>
+<script>{schedule_theme.FILTERS}</script>{calendar_dialog}""", active="schedule", signed_in=signed_in,
+                login_next=login_next, styles=schedule_theme.CSS)
 
 
 def caldav_root(request):
@@ -386,30 +486,3 @@ def caldav_root(request):
     if ":" in host:
         host = f"[{host}]"
     return f"http://{host}:{RADICALE_PORT}"
-
-
-def calendar_page(request, semesters):
-    blocks = []
-    for kind, label in (("groups", "Группы"), ("teachers", "Преподаватели")):
-        names = sorted({name for semester in semesters for name in semester.names(kind)}, key=str.casefold)
-        links = []
-        for name in names:
-            collection = calendar_export.calendar_id(kind, name)
-            caldav = f'{caldav_root(request)}/{calendar_export.CALDAV_USER}/{collection}/'
-            caldav_link = f' <a href="{e(caldav)}">CalDAV</a>' if RADICALE_URL else ""
-            links.append(f'<li>{e(name)}{caldav_link}</li>')
-        blocks.append(f'<section class="card"><h2>{label}</h2><ul class="calendar-list">{"".join(links) or "<li>Пока пусто</li>"}</ul></section>')
-    schedule = "/schedule" if PUBLIC_SCHEDULE else "/admin/schedule"
-    return page("Календари", f"""
-<header class="bar"><h1>Календари</h1><a href="{schedule}">Расписание</a></header>
-<label class="field">Найти группу или преподавателя<input id="search" type="search"></label>
-{''.join(blocks)}
-<script>
-const search = document.getElementById("search");
-search.addEventListener("input", () => {{
-    const query = search.value.trim().toLocaleLowerCase();
-    document.querySelectorAll(".calendar-list li").forEach(item => {{
-        item.hidden = !item.textContent.toLocaleLowerCase().includes(query);
-    }});
-}});
-</script>""", narrow=True)
