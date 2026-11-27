@@ -181,7 +181,7 @@ def _parse_schedule_days(raw_days, entity_type, target_name, anchor, sample):
                 ]
 
 
-def collect_templates(institution_id: int, start: date, sample: date, allow_empty_week: bool = False):
+def collect_templates(institution_id: int, start: date, sample: date):
     anchor = monday(start)
     last = sample + CYCLE - DAY
     results = {"groups": [], "teachers": []}
@@ -193,6 +193,6 @@ def collect_templates(institution_id: int, start: date, sample: date, allow_empt
     colors = {row[1] // 7 for rows in results.values() for row in rows}
     if not colors:
         raise ValueError("За эти даты Max не вернул занятий. Выберите две учебные недели.")
-    if len(colors) < 2 and not allow_empty_week:
-        raise ValueError("Одна из недель пуста. Проверьте даты или разрешите импорт пустой недели.")
+    if len(colors) < 2:
+        raise ValueError("Одна из недель пуста. Выберите две обычные учебные недели с занятиями.")
     return sort_templates(results)

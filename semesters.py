@@ -115,6 +115,13 @@ class SemesterStore:
                     target TEXT PRIMARY KEY,
                     revision TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS tstu_import (
+                    slot INTEGER PRIMARY KEY CHECK (slot = 1),
+                    job TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS app_state (
+                    key TEXT PRIMARY KEY
+                );
             """)
 
     @staticmethod
@@ -151,23 +158,26 @@ class SemesterStore:
             self._check_period(db, semester_id, start, end)
 
     def save(self, semester_id: int | None, start: date, end: date, sample: date | None, templates: dict) -> int:
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            return self.save_snapshot(db, semester_id, start, end, sample, templates)
+
+    def save_snapshot(self, db, semester_id, start, end, sample, templates):
         values = (
             start.isoformat(), end.isoformat(), sample.isoformat() if sample else "",
             datetime.now(TZ).isoformat(timespec="microseconds"), json.dumps(templates, ensure_ascii=False),
         )
-        with closing(self.connect()) as db, db:
-            db.execute("BEGIN IMMEDIATE")
-            self._check_period(db, semester_id, start, end)
-            if semester_id is not None:
-                db.execute(
-                    "UPDATE semesters SET start=?, end=?, sample=?, updated_at=?, templates=? WHERE id=?",
-                    (*values, semester_id),
-                )
-                return semester_id
-            return db.execute(
-                "INSERT INTO semesters (start, end, sample, updated_at, templates) VALUES (?, ?, ?, ?, ?)",
-                values,
-            ).lastrowid
+        self._check_period(db, semester_id, start, end)
+        if semester_id is not None:
+            db.execute(
+                "UPDATE semesters SET start=?, end=?, sample=?, updated_at=?, templates=? WHERE id=?",
+                (*values, semester_id),
+            )
+            return semester_id
+        return db.execute(
+            "INSERT INTO semesters (start, end, sample, updated_at, templates) VALUES (?, ?, ?, ?, ?)",
+            values,
+        ).lastrowid
 
     def published(self, target: str, revision: str) -> bool:
         with closing(self.connect()) as db:

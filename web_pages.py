@@ -1,10 +1,12 @@
 from datetime import date
 from html import escape
-from urllib.parse import quote, urlencode
+from urllib.parse import urlencode
 
 import calendar_export
+import admin_theme
 import sheets
 import sync_service
+import tstu_import
 from parser import client
 from semesters import COLORS, DAY, KINDS, WEEK, default_semester, monday, today, week_color
 from settings import (
@@ -70,14 +72,18 @@ def e(value) -> str:
     return escape(str(value), quote=True)
 
 
-def page(title, body, refresh=False, narrow=False):
+def page(title, body, refresh=False, narrow=False, sidebar=""):
     refresh_tag = '<meta http-equiv="refresh" content="4">' if refresh else ""
     width = ' class="narrow"' if narrow else ""
+    layout = f'<body class="admin"><div class="admin-shell">{sidebar}<main>{body}</main></div></body>' if sidebar else (
+        f'<body><main{width}>{body}</main></body>'
+    )
     return f"""<!doctype html>
 <html lang="ru">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-{refresh_tag}<title>{e(title)}</title><style>{CSS}</style></head>
-<body><main{width}>{body}</main></body>
+<link rel="icon" type="image/png" sizes="48x48" href="/favicon.png">
+{refresh_tag}<title>{e(title)}</title><style>{CSS}{admin_theme.CSS if sidebar else ""}</style></head>
+{layout}
 </html>"""
 
 
@@ -104,34 +110,58 @@ if (code) {
 """, narrow=True)
 
 
-def admin_page(request, semesters, selected, notice, error):
+def admin_import_state():
     state = sync_service.import_state.copy()
+    queued = tstu_import.progress()
+    if queued:
+        return {**queued, "running": True, "queued": True,
+                "detail": "" if queued["total"] or queued["waiting"] else queued["message"],
+                "label": "Пауза перед повтором" if queued["waiting"] else "Загрузка идёт",
+                "state": "waiting" if queued["waiting"] else "running"}
+    if state["error"]:
+        label, phase = "Ошибка", "error"
+    elif state["running"]:
+        label, phase = "Загрузка из Max", "running"
+    elif state["message"]:
+        label, phase = "Завершено", "done"
+    else:
+        label, phase = "Ожидание запуска", "idle"
+    return {**state, "queued": False, "completed": 0, "total": 0, "label": label, "state": phase,
+            "retry_at": "", "reason": "",
+            "detail": state["message"] or "Выберите семестр или задайте даты, чтобы начать импорт."}
+
+
+def admin_page(request, semesters, selected, notice, error):
+    sections = {"import": "Импорт", "semesters": "Семестры", "integrations": "Интеграции"}
+    section = request.query_params.get("section", "import")
+    if section not in sections:
+        section = "import"
+    nav = "".join(
+        f'<a href="/admin?section={key}" {"aria-current=page" if key == section else ""}>{label}</a>'
+        for key, label in sections.items()
+    )
+    sidebar = f"""<aside class="admin-sidebar">
+<div class="admin-brand"><img class="admin-symbol" src="/favicon.png" width="34" height="34" alt="">Расписание ТвГТУ</div>
+<nav class="admin-nav" aria-label="Разделы управления">{nav}</nav></aside>"""
+    state = admin_import_state()
     saved_token = bool(client.session_data.get("auth_token"))
     google = sheets.configured()
-    links = " · ".join(
-        f'<a href="/admin?semester={item.id}" {"aria-current=true" if selected and item.id == selected.id else ""}>'
-        f'{e(item.label)}</a>'
+    links = "".join(
+        f'<li class="bar"><strong>{e(item.label)}</strong>'
+        f'<a class="button quiet" href="/admin?semester={item.id}">Обновить расписание</a></li>'
         for item in semesters
     )
-    history = f'<p>{links}</p><a href="/admin?new=1">Добавить семестр</a>' if semesters else ""
     schedule_query = f'?semester={selected.id}' if selected else ""
     updated = ""
-    allow_empty = ""
     if selected:
         stamp = date.fromisoformat(selected.updated_at[:10])
-        source = f"Max · учебные недели с {selected.sample:%d.%m.%Y}" if selected.sample else "Сайт ТвГТУ"
-        updated = f'<p class="muted">Последний импорт {stamp:%d.%m.%Y} · {source}</p>'
-        offsets = {row[1] // 7 for kind in KINDS for row in selected.templates[kind]}
-        allow_empty = "checked" if len(offsets) == 1 else ""
-    export_links = ""
-    if selected:
-        export_links = (
-            f'<a href="/schedule/{selected.id}.xlsx">Скачать Excel</a>'
-            ' <a href="/calendars">Календари</a>'
-        )
+        source = "Max" if selected.sample else "Сайт ТвГТУ"
+        sample_card = f'<div class="metric"><dt>Начало выборки Max</dt><dd>{selected.sample:%d.%m.%Y}</dd></div>' if selected.sample else ""
+        updated = f"""<dl class="metrics">
+          <div class="metric"><dt>Последний импорт</dt><dd>{stamp:%d.%m.%Y}</dd></div>
+          <div class="metric"><dt>Источник</dt><dd>{source}</dd></div>{sample_card}
+        </dl>"""
     displayed = f'<p class="notice{" error" if error else ""}" role="status">{e(notice)}</p>' if notice else ""
-    if state["message"]:
-        displayed += f'<p class="notice{" error" if state["error"] else ""}" role="status">{e(state["message"])}</p>'
     caldav = sync_service.publish_state.get("Radicale", "Ожидает импорта") if RADICALE_URL else "Отключён"
     google_status = sync_service.publish_state.get("Google Таблицы", "Ожидает выгрузки") if google else "Отключён"
     caldav_password = ""
@@ -141,8 +171,9 @@ def admin_page(request, semesters, selected, notice, error):
         except OSError:
             pass
     caldav_connection = (
-        f'<p>Сервер <code>{e(caldav_root(request))}/</code> · '
-        f'логин <code>{calendar_export.CALDAV_USER}</code> · пароль <code>{e(caldav_password)}</code></p>'
+        f'<dl class="connection"><dt>Сервер</dt><dd><code>{e(caldav_root(request))}/</code></dd>'
+        f'<dt>Логин</dt><dd><code>{calendar_export.CALDAV_USER}</code></dd>'
+        f'<dt>Пароль</dt><dd><code>{e(caldav_password)}</code></dd></dl>'
         if caldav_password else ""
     )
     disable_google = (
@@ -153,47 +184,110 @@ def admin_page(request, semesters, selected, notice, error):
     start = request.query_params.get("draft_start", selected.start if selected else "")
     end = request.query_params.get("draft_end", selected.end if selected else "")
     sample = request.query_params.get("draft_sample", selected.sample if selected else None)
-    body = f"""
-<header class="bar"><h1>Управление расписанием</h1>
-<a href="{'/schedule' if PUBLIC_SCHEDULE else '/admin/schedule'}{schedule_query}">Посмотреть расписание</a></header>
+    title = sections[section]
+    explicit_semester = section == "import" and (
+        "semester" in request.query_params or "new" in request.query_params or "draft_start" in request.query_params
+    )
+    if explicit_semester:
+        title = "Обновление семестра" if selected else "Новый семестр"
+        header_link = '<a class="button quiet" href="/admin?section=semesters">К списку семестров</a>'
+    else:
+        schedule_path = "/schedule" if PUBLIC_SCHEDULE else "/admin/schedule"
+        header_link = f'<a class="button quiet" href="{schedule_path}{schedule_query}">Открыть расписание ↗</a>'
+    header = f"""
+<header class="bar"><h1>{title}</h1>{header_link}</header>
 {displayed}
+"""
+    if section == "semesters":
+        body = f"""
 <section class="card">
-    <h2>{'Обновить семестр' if selected else 'Импортировать семестр'}</h2>
-    {history}
+    <div class="bar"><h2>История семестров</h2><a class="button" href="/admin?new=1">Добавить семестр</a></div>
+    <p class="muted">Новый период можно добавить, как только вуз опубликует его расписание. Даты разных семестров не должны пересекаться.</p>
+    {f'<ul class="term-list">{links}</ul>' if links else '<p class="muted">Семестры появятся здесь после загрузки расписания.</p>'}
+</section>"""
+        return page(sections[section], header + body, sidebar=sidebar)
+    if section == "import":
+        amount = f'max="{state["total"]}" value="{state["completed"]}"' if state["total"] else ""
+        percentage = f'{state["completed"] * 100 // state["total"]}%' if state["total"] else ""
+        period_help = ("После загрузки первых занятий новый период появится в истории семестров."
+                       if selected is None else "Импорт обновит расписание выбранного семестра.")
+        primary_label = "Создать семестр и загрузить расписание" if selected is None else "Обновить с сайта ТвГТУ"
+        choose_semester = '<a class="button quiet" href="/admin?section=semesters">Выбрать семестр</a>' if not explicit_semester else ""
+        body = f"""
+<section class="card" id="import-status" data-state="{state['state']}">
+    <div class="bar"><h2>Ход загрузки</h2><span id="import-badge" class="state-pill" role="status">{e(state['label'])}</span></div>
+    <progress id="import-progress" aria-label="Ход импорта" {amount} {'hidden' if not state['running'] else ''}></progress>
+    <dl class="metrics" id="import-metrics" aria-live="polite" {'hidden' if not state['total'] else ''}>
+        <div class="metric"><dt>Обработано групп</dt><dd><span id="import-groups">{state['completed']}</span><small id="import-total"> из {state['total']}</small></dd></div>
+        <div class="metric"><dt>Выполнено</dt><dd id="import-count">{percentage}</dd></div>
+    </dl>
+    <dl id="import-retry" class="metric retry-card" role="status" {'hidden' if not state.get('retry_at') else ''}>
+        <dt>Следующая попытка</dt><dd id="retry-time">{e(state.get('retry_at', ''))}</dd>
+        <dd id="retry-reason" class="muted">{e(state.get('reason', ''))}</dd>
+    </dl>
+    <p id="import-message" class="muted" role="status" {'hidden' if not state['detail'] else ''}>{e(state['detail'])}</p>
+    <form id="cancel-import" action="/admin/tstu/cancel" method="post" {'hidden' if not state['queued'] else ''}>
+        <button class="danger">Остановить загрузку</button>
+    </form>
+</section>
+<form action="/trigger-sync" method="post">
+<section class="card">
+    <div class="bar"><h2>Даты семестра</h2>{choose_semester}</div>
     {updated}
-    <p class="muted">Укажите даты семестра, чей шаблон опубликован на сайте ТвГТУ.</p>
-    <form action="/trigger-sync" method="post">
+    <p class="muted">{period_help}</p>
         {f'<input type="hidden" name="semester_id" value="{selected.id}">' if selected else ""}
         <div class="fields">
             <label class="field">Начало семестра<input type="date" name="start" value="{e(start)}" required></label>
             <label class="field">Конец семестра<input type="date" name="end" value="{e(end)}" required></label>
         </div>
-        <div class="row"><button name="source" value="tstu" {'disabled' if state['running'] else ''}>Загрузить с сайта ТвГТУ</button>{export_links}</div>
-        <details>
-            <summary>Резервная загрузка через Max</summary>
+</section>
+<div class="cards">
+        <section class="card import-source">
+            <div class="bar"><h2>Сайт ТвГТУ</h2><span class="state-pill">Основной источник</span></div>
+            <p class="muted">Загружает расписание напрямую без токена. Выберите этот способ для обычного обновления.</p>
+            <button name="source" value="tstu" data-import-action {'disabled' if state['running'] else ''}>{primary_label}</button>
+        </section>
+        <section class="card import-source">
+            <div class="bar"><h2>Max</h2><span class="state-pill">Резервный источник</span></div>
+            <p class="muted">Используйте, если сайт ТвГТУ недоступен.</p>
             <label class="field">Токен Max (WebAppData)
-                <input type="password" name="link" autocomplete="off"
+                <input type="password" name="link" id="max-token" autocomplete="off"
                     placeholder="{'Можно использовать сохранённый токен' if saved_token else 'Вставьте ссылку или WebAppData'}">
             </label>
             <label class="field">Понедельник первой недели
                 <input type="date" name="sample" value="{e(sample or '')}">
                 <small>Загрузим выбранную и следующую неделю. Оставьте поле пустым для автоматического выбора.</small>
             </label>
-            <label><input type="checkbox" name="allow_empty_week" value="true" {allow_empty}> Разрешить одну пустую неделю</label>
-            <p><button class="quiet" name="source" value="max" {'disabled' if state['running'] else ''}>Загрузить через Max</button></p>
-            <details><summary>Tampermonkey</summary>
-                <p><a href="/max-schedule.user.js">Установить скрипт</a></p>
-                <label class="field">Адрес API<input readonly value="{e(endpoint)}"></label>
-                <label class="field">API-ключ<input readonly value="{e(sync_api_key())}"></label>
-            </details>
-        </details>
-    </form>
+            <button class="quiet" name="source" value="max" data-import-action {'disabled' if state['running'] else ''}>Загрузить через Max</button>
+        </section>
+</div>
+</form>
+<section class="card">
+    <div class="bar"><h2>Tampermonkey для Max</h2><a class="button quiet" href="/max-schedule.user.js">Установить скрипт</a></div>
+    <div class="fields">
+        <label class="field">Адрес API<input readonly value="{e(endpoint)}"></label>
+        <div class="field">
+            <label for="tampermonkey-key">API-ключ</label>
+            <div class="key-field">
+                <input id="tampermonkey-key" type="password" readonly value="{e(sync_api_key())}">
+                <button class="quiet" type="button" id="toggle-key" aria-controls="tampermonkey-key" aria-pressed="false">Показать</button>
+            </div>
+        </div>
+    </div>
+</section>
+<script>{admin_theme.POLL}</script>"""
+        return page(title, header + body, sidebar=sidebar)
+    body = f"""
+<div class="cards">
+<section class="card">
+    <h2>Radicale</h2>
+    <p class="state-pill">{e(caldav)}</p>
+    {'<p><a class="button quiet" href="/calendars">Открыть календари</a></p>' if RADICALE_URL else ""}
+    {f'<details><summary>Подключение CalDAV</summary>{caldav_connection}</details>' if caldav_connection else ""}
 </section>
 <section class="card">
-    <h2>Календари и Google Таблицы</h2>
-    <p>Radicale · {e(caldav)}</p>
-    {f'<details><summary>Подключение CalDAV</summary>{caldav_connection}</details>' if caldav_connection else ""}
-    <p>Google Таблицы · {e(google_status)}</p>
+    <h2>Google Таблицы</h2>
+    <p class="state-pill">{e(google_status)}</p>
     <details>
         <summary>Настроить Google Таблицы</summary>
         <p class="muted">Предоставьте сервисному аккаунту доступ редактора к таблице и загрузите его JSON-ключ.</p>
@@ -204,10 +298,11 @@ def admin_page(request, semesters, selected, notice, error):
         </form>
         {disable_google}
     </details>
-    <form action="/admin/publish" method="post"><button class="quiet">Повторить выгрузку из базы</button></form>
 </section>
+</div>
+<form action="/admin/publish" method="post"><button class="quiet">Повторить выгрузку из базы</button></form>
 """
-    return page("Управление расписанием", body, refresh=state["running"], narrow=True)
+    return page(sections[section], header + body, sidebar=sidebar)
 
 
 def _query(path, semester_id, entity="", week=None):
@@ -224,7 +319,12 @@ def schedule_page(semesters, semester_id, entity, week, public):
     header = '<header class="bar"><h1>Расписание</h1>'
     header += '<nav class="row"><a href="/calendars">Календари</a><a href="/admin">Управление</a></nav></header>'
     if not selected:
-        return page("Расписание", header + '<p class="card">Расписание появится после импорта семестра.</p>')
+        loading = bool(tstu_import.status())
+        message = ("Расписание загружается с сайта ТвГТУ. Первые группы появятся здесь по мере загрузки."
+                   if loading else "Расписание появится после импорта семестра.")
+        return page("Расписание", header + f'<p class="card">{message}</p>', refresh=loading)
+    if tstu_import.status(selected.id):
+        header += '<p class="notice">Импорт продолжается. Здесь уже доступны загруженные группы.</p>'
 
     entries = {kind: selected.names(kind) for kind in KINDS}
     kind, _, name = entity.partition(":")
@@ -254,7 +354,7 @@ def schedule_page(semesters, semester_id, entity, week, public):
     <label class="field">Группа или преподаватель<select name="entity">{options}</select></label>
     <label class="field">Дата в нужной неделе<input type="date" name="week" value="{max(week, selected.start)}"></label>
 </div>
-<div class="row"><button>Показать</button><a href="/schedule/{selected.id}.xlsx">Скачать семестр в Excel</a></div>
+<div class="row"><button>Показать</button></div>
 </form>
 """
     color = week_color(selected.start, week)
@@ -266,8 +366,8 @@ def schedule_page(semesters, semester_id, entity, week, public):
     for when, rows in days.items():
         lessons = []
         for _, _, _, _, slot, span, subject, lesson_type, other, room, _ in rows:
-            duration = " · ".join(str(value) for value in (f"{slot} пара" if slot else "", span) if value)
-            info = " · ".join(value for value in (lesson_type, other, room) if value)
+            duration = ", ".join(str(value) for value in (f"{slot} пара" if slot else "", span) if value)
+            info = ", ".join(value for value in (lesson_type, other, room) if value)
             lessons.append(f'<div class="lesson"><small>{e(duration)}</small><strong>{e(subject)}</strong><small>{e(info)}</small></div>')
         sections.append(f'<section class="day card"><h2>{e(rows[0][3])}, {date.fromisoformat(when):%d.%m}</h2>{"".join(lessons)}</section>')
     results = "".join(sections) or '<p class="card">На этой неделе занятий нет.</p>'
@@ -296,8 +396,8 @@ def calendar_page(request, semesters):
         for name in names:
             collection = calendar_export.calendar_id(kind, name)
             caldav = f'{caldav_root(request)}/{calendar_export.CALDAV_USER}/{collection}/'
-            caldav_link = f' · <a href="{e(caldav)}">CalDAV</a>' if RADICALE_URL else ""
-            links.append(f'<li>{e(name)} · <a href="/calendar/{kind}/{quote(name, safe="")}.ics">ICS</a>{caldav_link}</li>')
+            caldav_link = f' <a href="{e(caldav)}">CalDAV</a>' if RADICALE_URL else ""
+            links.append(f'<li>{e(name)}{caldav_link}</li>')
         blocks.append(f'<section class="card"><h2>{label}</h2><ul class="calendar-list">{"".join(links) or "<li>Пока пусто</li>"}</ul></section>')
     schedule = "/schedule" if PUBLIC_SCHEDULE else "/admin/schedule"
     return page("Календари", f"""

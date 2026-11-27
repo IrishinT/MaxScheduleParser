@@ -60,23 +60,21 @@ class SemesterTests(unittest.TestCase):
         with patch("sync_service.collect_templates", side_effect=ValueError("Ошибка Max")), patch(
             "sync_service.publish_saved",
         ) as publish:
-            import_semester(semester_id, START, END, SAMPLE, "", False)
+            import_semester(semester_id, START, END, SAMPLE, "")
         publish.assert_not_called()
         self.assertEqual(store.get(semester_id), before)
         self.assertTrue(import_state["error"])
 
     def test_university_import_uses_no_max_credentials_and_publishes_saved_semester(self):
-        templates = {"groups": [["Группа", 2, 1, "09:00 - 10:30", "Лекция", "", "", ""]], "teachers": []}
-        self.assertTrue(reserve_import())
-        with patch("sync_service.tstu.collect_templates", return_value=templates), patch(
-            "sync_service.client.auth_by_init_data",
-        ) as auth, patch("sync_service.collect_templates") as max_import, patch("sync_service.publish_saved") as publish:
-            import_semester(None, START, END, None, "", False)
-        auth.assert_not_called()
-        max_import.assert_not_called()
+        from sync_service import continue_tstu_import, queue_tstu_import
+
+        self.assertTrue(queue_tstu_import(None, START, END))
+        self.assertFalse(reserve_import())
+        with patch("sync_service.tstu_import.step", return_value=("Импорт завершён.", False)), patch(
+            "sync_service.publish_saved",
+        ) as publish:
+            continue_tstu_import()
         publish.assert_called_once_with()
-        self.assertIsNone(store.list()[0].sample)
-        self.assertEqual(store.list()[0].templates, templates)
 
     def test_history_survives_update_and_intersections_are_rejected(self):
         templates = {"groups": [], "teachers": []}

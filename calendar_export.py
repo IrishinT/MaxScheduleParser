@@ -1,10 +1,8 @@
 import hashlib
 import logging
-import os
 import re
 from collections import defaultdict
 from datetime import datetime, time, timezone
-from pathlib import Path
 from xml.etree import ElementTree
 
 import requests
@@ -14,14 +12,8 @@ from semesters import CYCLE, DAY, KINDS, monday
 from settings import RADICALE_PASSWORD_FILE, RADICALE_URL, TZ
 
 log = logging.getLogger(__name__)
-ICS_DIR = Path(os.getenv("ICS_DIR", "ics"))
 CALDAV_USER = "schedule"
 MANAGED = r"(?:groups|teachers)-[0-9a-f]{24}"
-
-
-def legacy_feed(kind: str, name: str) -> Path:
-    safe = re.sub(r'[\\/:*?"<>|\s]+', "_", name).strip("._") or "_"
-    return ICS_DIR / kind / f"{safe}.ics"
 
 
 def calendar_id(kind: str, name: str) -> str:
@@ -77,11 +69,10 @@ def _add_events(calendars, semester, kind, rows):
             calendars[row[0]].append(event)
 
 
-def calendar_events(semesters, kind, name=None):
+def calendar_events(semesters, kind):
     calendars = defaultdict(list)
     for semester in semesters:
-        rows = (row for row in semester.templates[kind] if name is None or row[0] == name)
-        _add_events(calendars, semester, kind, rows)
+        _add_events(calendars, semester, kind, semester.templates[kind])
     return calendars
 
 

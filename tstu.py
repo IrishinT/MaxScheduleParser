@@ -1,30 +1,42 @@
 import re
-from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor
+import time
 from datetime import datetime, timedelta
+from email.utils import parsedate_to_datetime
+from math import ceil
 
 import requests
 from bs4 import BeautifulSoup, Tag
 
-from semesters import sort_templates
 
 GROUPS_URL = "https://new.tstu.tver.ru/api/tver_polytech_bot/schedule_groups/"
 GROUP_FIELD = "schedule_site_group"
 DAYS = ("понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье")
 SLOTS = ("08:30", "10:15", "12:15", "14:00", "15:45", "17:30", "19:05")
 LESSON_DURATION = timedelta(minutes=95)
-WORKERS = 3
 
 
-def _page(group_id=None):
-    response = requests.get(
-        GROUPS_URL, params={GROUP_FIELD: group_id} if group_id is not None else None, timeout=(5, 15),
-    )
+def retry_delay(response, default):
+    if response is None:
+        return default
+    header = response.headers.get("Retry-After", "").strip()
+    if header.isascii() and header.isdecimal():
+        return max(default, int(header))
+    if header:
+        try:
+            return max(default, ceil(parsedate_to_datetime(header).timestamp() - time.time()))
+        except (ValueError, OverflowError):
+            pass
+    return default
+
+
+def page(session, group_id=None):
+    params = {GROUP_FIELD: group_id} if group_id is not None else None
+    response = session.get(GROUPS_URL, params=params, timeout=(5, 15))
     response.raise_for_status()
     return BeautifulSoup(response.content, "html.parser", from_encoding="utf-8")
 
 
-def _catalog(page):
+def catalog(page):
     groups = [
         (option["value"], option.get_text(" ", strip=True))
         for option in page.select(f"select#{GROUP_FIELD} option[value]")
@@ -61,7 +73,7 @@ def _lesson_parts(cell):
         yield subject, "", ()
 
 
-def _parse_group(page, group_id):
+def parse_group(page, group_id):
     selected = page.select_one(f"select#{GROUP_FIELD} option[selected]")
     table = page.select_one(".table-responsive table.table")
     if selected is None or selected.get("value") != group_id or table is None:
@@ -109,31 +121,3 @@ def _parse_group(page, group_id):
                 subject += f" {subgroup[1]}"
             for offset in offsets:
                 yield offset, slot, span, subject, lesson_type.removesuffix(")"), teachers, room
-
-
-def _load_group(group):
-    group_id, name = group
-    try:
-        return name, list(_parse_group(_page(group_id), group_id))
-    except ValueError as exc:
-        raise ValueError(f"{name}: {exc}") from exc
-
-
-def collect_templates():
-    groups = _catalog(_page())
-    group_rows = []
-    teacher_groups = defaultdict(set)
-    with ThreadPoolExecutor(max_workers=WORKERS) as pool:
-        for index in range(0, len(groups), WORKERS):
-            for group, lessons in pool.map(_load_group, groups[index:index + WORKERS]):
-                for offset, slot, span, subject, kind, teachers, room in lessons:
-                    group_rows.append((group, offset, slot, span, subject, kind, ", ".join(teachers), room))
-                    for teacher in teachers:
-                        teacher_groups[teacher, offset, slot, span, subject, kind, room].add(group)
-    if not group_rows:
-        raise ValueError("ТвГТУ не вернул регулярных занятий.")
-    teacher_rows = [
-        (teacher, offset, slot, span, subject, kind, ", ".join(sorted(names)), room)
-        for (teacher, offset, slot, span, subject, kind, room), names in teacher_groups.items()
-    ]
-    return sort_templates({"groups": group_rows, "teachers": teacher_rows})

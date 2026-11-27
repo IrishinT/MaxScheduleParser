@@ -11,18 +11,18 @@ from typing import Literal
 from urllib.parse import urlencode, urlsplit
 
 from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel, Field
 
-import calendar_export
 import sheets
 import sync_service
+import tstu_import
 import web_pages
-from excel_export import build_workbook
+from backend_logging import backend_log_file
 from parser import client
-from semesters import KINDS, default_semester, source_week, store, validate_period
-from settings import ADMIN_USERNAME, PUBLIC_SCHEDULE, admin_password, persistent_secret, sync_api_key
+from semesters import default_semester, source_week, store, validate_period
+from settings import ADMIN_USERNAME, DATA_DIR, PUBLIC_SCHEDULE, admin_password, persistent_secret, sync_api_key
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger(__name__)
@@ -33,20 +33,31 @@ USERSCRIPT = Path(__file__).with_name("Max Auto-Sync Schedule-2.0.user(1).js")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    store.initialize()
-    admin_password()
-    sync_api_key()
-    persistent_secret("cookie-key")
-    setup_url = os.getenv("SETUP_URL")
-    app.state.setup_key = secrets.token_urlsafe(32)
-    app.state.setup_expires = time.monotonic() + 3600
-    if setup_url:
-        log.info("Откройте панель настройки в браузере: %s/setup#%s", setup_url.rstrip("/"), app.state.setup_key)
-    scheduler = sync_service.start_scheduler()
-    try:
-        yield
-    finally:
-        scheduler.shutdown(wait=False)
+    with backend_log_file(DATA_DIR):
+        log.info("Запуск приложения")
+        try:
+            store.initialize()
+            admin_password()
+            sync_api_key()
+            persistent_secret("cookie-key")
+            setup_url = os.getenv("SETUP_URL")
+            app.state.setup_key = secrets.token_urlsafe(32)
+            app.state.setup_expires = time.monotonic() + 3600
+            if setup_url:
+                log.info("Откройте панель настройки в браузере: %s/setup#%s", setup_url.rstrip("/"),
+                         app.state.setup_key, extra={"console_only": True})
+            tstu_import.enqueue_initial()
+            if progress := tstu_import.status():
+                log.info("%s", progress)
+            scheduler = sync_service.start_scheduler()
+            try:
+                yield
+            finally:
+                scheduler.shutdown(wait=False)
+                log.info("Приложение остановлено")
+        except Exception:
+            log.exception("Ошибка жизненного цикла приложения")
+            raise
 
 
 app = FastAPI(title="Max Schedule Sync", lifespan=lifespan)
@@ -73,15 +84,26 @@ def _has_cookie(request: Request) -> bool:
 
 
 def same_origin(request: Request):
+    fetch_site = request.headers.get("Sec-Fetch-Site")
+    if fetch_site == "same-origin":
+        # The browser sees the public URL even when the proxy rewrites Host.
+        return
+
     origin = request.headers.get("Origin")
-    try:
-        origin_host = urlsplit(origin).netloc.lower() if origin is not None else None
-    except ValueError:
-        raise HTTPException(403, "Откройте форму с адреса приложения.") from None
-    if request.headers.get("Sec-Fetch-Site") == "cross-site" or (
-        origin_host is not None and origin_host != request.url.netloc.lower()
-    ):
-        raise HTTPException(403, "Откройте форму с адреса приложения.")
+    if fetch_site not in {"cross-site", "same-site"}:
+        if origin is None:
+            return
+        try:
+            source = urlsplit(origin)
+            if source.scheme in {"http", "https"} and source.netloc:
+                if source.netloc.lower() == request.url.netloc.lower():
+                    return
+                public_url = urlsplit(os.getenv("SETUP_URL") or "")
+                if (source.scheme, source.netloc.lower()) == (public_url.scheme, public_url.netloc.lower()):
+                    return
+        except ValueError:
+            pass
+    raise HTTPException(403, "Откройте форму с адреса приложения.")
 
 
 def verify_credentials(request: Request, credentials: HTTPBasicCredentials | None = Depends(security)):
@@ -99,8 +121,10 @@ async def _schedule_access(request: Request, credentials: HTTPBasicCredentials |
         verify_credentials(request, credentials)
 
 
-def _admin_redirect(semester_id=None, notice=None, error=False, draft=None):
+def _admin_redirect(semester_id=None, notice=None, error=False, draft=None, section=None):
     params = dict(draft or {})
+    if section:
+        params["section"] = section
     if semester_id:
         params["semester"] = semester_id
     if notice:
@@ -115,7 +139,7 @@ def _admin_redirect(semester_id=None, notice=None, error=False, draft=None):
 
 @app.get("/setup", response_class=HTMLResponse)
 def setup_page():
-    return HTMLResponse(web_pages.setup_page(), headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
+    return HTMLResponse(web_pages.setup_page(), headers={"Cache-Control": "no-store", "Referrer-Policy": "same-origin"})
 
 
 @app.post("/setup")
@@ -148,7 +172,12 @@ def admin_panel(request: Request, semester: int | None = None, new: bool = False
     else:
         selected = default_semester(semesters)
     page = web_pages.admin_page(request, semesters, None if new else selected, notice, error)
-    return HTMLResponse(page, headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
+    return HTMLResponse(page, headers={"Cache-Control": "no-store", "Referrer-Policy": "same-origin"})
+
+
+@app.get("/admin/import-status")
+def admin_import_status(_=Depends(verify_credentials)):
+    return JSONResponse(web_pages.admin_import_state(), headers={"Cache-Control": "no-store"})
 
 
 @app.post("/update-link")
@@ -157,6 +186,7 @@ def update_link(link: str = Form(..., max_length=20000), _=Depends(verify_creden
         client.auth_by_init_data(link)
         return _admin_redirect(notice="Токен Max сохранён.")
     except ValueError as exc:
+        log.warning("Max отклонил авторизацию через панель")
         return _admin_redirect(notice=str(exc), error=True)
     except Exception:
         log.exception("Не удалось обновить токен Max")
@@ -171,6 +201,7 @@ def quick_sync(data: QuickSyncRequest, x_api_key: str = Header(default="")):
         session = client.auth_by_init_data(data.link)
         return {"status": "success", "message": "Токены обновлены", "updated_at": session["updated_at"]}
     except ValueError as exc:
+        log.warning("Max отклонил авторизацию через API")
         raise HTTPException(400, str(exc)) from exc
     except Exception as exc:
         log.exception("Не удалось обновить токен Max")
@@ -181,7 +212,7 @@ def quick_sync(data: QuickSyncRequest, x_api_key: str = Header(default="")):
 def trigger_sync(
     tasks: BackgroundTasks, semester_id: int | None = Form(None), start: date | None = Form(None),
     end: date | None = Form(None), sample: date | None = Form(None), link: str = Form("", max_length=20000),
-    allow_empty_week: bool = Form(False), source: Literal["tstu", "max"] | None = Form(None),
+    source: Literal["tstu", "max"] | None = Form(None),
     _=Depends(verify_credentials),
 ):
     link = link.strip()
@@ -208,9 +239,18 @@ def trigger_sync(
             sample = None
     except ValueError as exc:
         return _admin_redirect(semester_id, str(exc), error=True, draft=draft)
-    if sync_service.reserve_import():
-        tasks.add_task(sync_service.import_semester, semester_id, start, end, sample, link, allow_empty_week)
+    if not use_max:
+        if not sync_service.queue_tstu_import(semester_id, start, end):
+            return _admin_redirect(semester_id, "Импорт уже выполняется или ожидает повтора.", draft=draft)
+    elif sync_service.reserve_import():
+        tasks.add_task(sync_service.import_semester, semester_id, start, end, sample, link)
     return _admin_redirect(semester_id, draft=draft)
+
+
+@app.post("/admin/tstu/cancel")
+def cancel_tstu_import(_=Depends(verify_credentials)):
+    tstu_import.cancel()
+    return _admin_redirect(notice="Импорт остановлен. Уже загруженное расписание сохранено.")
 
 
 @app.post("/admin/google")
@@ -222,26 +262,32 @@ def configure_google(tasks: BackgroundTasks, sheet: str = Form(...),
             raise ValueError("JSON-ключ должен быть меньше 64 КБ.")
         sheets.save_config(sheet, contents)
     except ValueError as exc:
-        return _admin_redirect(notice=str(exc), error=True)
+        return _admin_redirect(notice=str(exc), error=True, section="integrations")
     tasks.add_task(sync_service.publish_saved)
-    return _admin_redirect(notice="Настройки Google Таблиц сохранены.")
+    return _admin_redirect(notice="Настройки Google Таблиц сохранены.", section="integrations")
 
 
 @app.post("/admin/google/disable")
 def disable_google(_=Depends(verify_credentials)):
     sheets.disable()
-    return _admin_redirect(notice="Экспорт в Google Таблицы отключён.")
+    return _admin_redirect(notice="Экспорт в Google Таблицы отключён.", section="integrations")
 
 
 @app.post("/admin/publish")
 def retry_publication(tasks: BackgroundTasks, _=Depends(verify_credentials)):
     tasks.add_task(sync_service.publish_saved, True)
-    return _admin_redirect(notice="Запрошено обновление из локальной базы.")
+    return _admin_redirect(notice="Запрошено обновление из локальной базы.", section="integrations")
 
 
 @app.get("/max-schedule.user.js")
 def userscript():
     return FileResponse(USERSCRIPT, media_type="application/javascript; charset=utf-8")
+
+
+@app.get("/favicon.png", include_in_schema=False)
+@app.get("/favicon.ico", include_in_schema=False)
+def favicon():
+    return FileResponse(Path(__file__).with_name("favicon.png"), media_type="image/png")
 
 
 @app.get("/schedule", response_class=HTMLResponse)
@@ -257,34 +303,6 @@ def admin_schedule(semester: int | None = None, entity: str = "",
     return web_pages.schedule_page(store.list(), semester, entity, week, public=False)
 
 
-@app.get("/schedule/{semester_id}.xlsx", dependencies=[Depends(_schedule_access)])
-def download_excel(semester_id: int):
-    semester = store.get(semester_id)
-    if not semester:
-        raise HTTPException(404, "Семестр не найден.")
-    return Response(build_workbook(semester).getvalue(),
-                    media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                    headers={"Content-Disposition": f'attachment; filename="schedule-{semester.start}.xlsx"'})
-
-
 @app.get("/calendars", response_class=HTMLResponse, dependencies=[Depends(_schedule_access)])
 def calendars_page(request: Request):
     return web_pages.calendar_page(request, store.list())
-
-
-@app.get("/calendar/{kind}/{name:path}.ics", dependencies=[Depends(_schedule_access)])
-def calendar_feed(kind: str, name: str):
-    if kind not in KINDS:
-        raise HTTPException(404, "Календарь не найден.")
-    semesters = store.list()
-    names = {item for semester in semesters for item in semester.names(kind)}
-    title = name if name in names else next(
-        (item for item in sorted(names) if calendar_export.legacy_feed(kind, item).stem == name), None,
-    )
-    if title is not None:
-        events = calendar_export.calendar_events(semesters, kind, title).get(title, [])
-        return Response(calendar_export.as_ical(title, events), media_type="text/calendar; charset=utf-8")
-    path = calendar_export.legacy_feed(kind, name)
-    if path.is_file():
-        return FileResponse(path, media_type="text/calendar; charset=utf-8")
-    raise HTTPException(404, "Календарь не найден.")

@@ -16,7 +16,7 @@ FROM base AS app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY *.py *.js ./
+COPY *.py *.js favicon.png ./
 
 EXPOSE 8000
 
