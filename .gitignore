@@ -2,6 +2,7 @@
 .env
 google_credentials.json
 session.json
+data/
 
 # --- Виртуальное окружение Python ---
 .venv/

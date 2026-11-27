@@ -6,8 +6,9 @@ python-multipart==0.0.33
 pydantic==2.14.3
 python-dotenv==1.2.4
 
-# Работа с сетью и парсинг Max
+# Загрузка расписания ТвГТУ и Max
 requests==2.34.2
+beautifulsoup4==4.14.3
 
 # Интеграция с Google Таблицами
 gspread==6.2.1
@@ -15,5 +16,7 @@ gspread==6.2.1
 # Фоновые периодические задачи
 APScheduler==3.11.3
 
-# Экспорт расписания в календарь (.ics)
+# Экспорт расписания в Excel и календарь
 icalendar==6.3.1
+XlsxWriter==3.2.9
+tzdata==2026.6
