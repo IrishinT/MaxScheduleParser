@@ -62,17 +62,10 @@ class AdminPageTests(unittest.TestCase):
         self.assertNotIn('action="/trigger-sync"', integrations)
         self.assertNotIn("<details", integrations)
 
-    def test_caldav_copy_fields_use_default_or_configured_address(self):
-        with patch("web_pages.tstu_import.progress", return_value=None), patch(
-            "web_pages.RADICALE_URL", "http://radicale:5232",
-        ), patch("web_pages.RADICALE_PORT", "5232"), patch("web_pages.RADICALE_PASSWORD_FILE") as password:
-            password.read_text.return_value = "test-secret"
-            with patch("web_pages.RADICALE_PUBLIC_URL", ""):
-                local = admin_page("integrations")
-            with patch("web_pages.RADICALE_PUBLIC_URL", "https://caldav.example.org/dav"):
-                public = admin_page("integrations")
-        self.assertIn('value="http://localhost:5232/"', local)
-        self.assertIn('value="https://caldav.example.org/dav/"', public)
-        self.assertIn('id="caldav-password" type="password"', local)
+    def test_radicale_card_links_to_schedule_without_credentials(self):
+        with patch("web_pages.RADICALE_URL", "http://radicale:5232"):
+            html = admin_page("integrations")
+        self.assertIn('id="radicale-status"', html)
+        self.assertIn('href="/schedule#calendar"', html)
         for field in ("server", "login", "password"):
-            self.assertIn(f'data-copy="caldav-{field}"', local)
+            self.assertNotIn(f'id="caldav-{field}"', html)

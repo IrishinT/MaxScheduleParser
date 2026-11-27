@@ -1,6 +1,6 @@
 from datetime import date
 from html import escape
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import urlencode
 
 import calendar_export
 import admin_theme
@@ -11,7 +11,7 @@ import tstu_import
 from parser import client
 from semesters import COLORS, DAY, KINDS, WEEK, default_semester, monday, today, week_color
 from settings import (
-    PUBLIC_SCHEDULE, RADICALE_PASSWORD_FILE, RADICALE_PORT, RADICALE_PUBLIC_URL, RADICALE_URL, sync_api_key,
+    PUBLIC_SCHEDULE, RADICALE_PORT, RADICALE_PUBLIC_URL, RADICALE_URL, sync_api_key,
 )
 
 CSS = """
@@ -197,6 +197,9 @@ def admin_page(request, semesters, selected, notice, error):
     if explicit_semester:
         title = "Обновление семестра" if selected else "Новый семестр"
         header_link = '<a class="button quiet" href="/admin?section=semesters">К списку семестров</a>'
+    elif section == "integrations":
+        header_link = ('<form action="/admin/publish" method="post">'
+                       '<button class="quiet">Повторить выгрузку во все интеграции</button></form>')
     else:
         header_link = ""
     header = f"""
@@ -282,16 +285,16 @@ def admin_page(request, semesters, selected, notice, error):
 </section>
 <script>{admin_theme.POLL}</script>"""
         return page(title, header + body, active=section, signed_in=True)
-    return page(title, header + integrations_cards(request), active=section, signed_in=True)
+    return page(title, header + integrations_cards(), active=section, signed_in=True)
 
 
-def _caldav_field(field, label, value, is_password=False):
+def _caldav_field(field, label, value):
     input_id = f"caldav-{field}"
     return f"""
 <div class="field">
     <label for="{input_id}">{label}</label>
     <div class="key-field">
-        <input id="{input_id}" type="{'password' if is_password else 'text'}" readonly value="{e(value)}"
+        <input id="{input_id}" type="text" readonly value="{e(value)}"
                autocomplete="off" spellcheck="false">
         <button class="quiet" type="button" data-copy="{input_id}" aria-label="Скопировать: {label.lower()}">Скопировать</button>
     </div>
@@ -305,36 +308,18 @@ def integration_statuses():
     }
 
 
-def integrations_cards(request):
+def integrations_cards():
     statuses = integration_statuses()
     google = sheets.configured()
     saved_sheet = sheets.saved_sheet_id()
     saved_notice = '<p class="muted">Настройки сохранены. Для повторной выгрузки ключ загружать заново не нужно.</p>' if saved_sheet else ""
-    connection = ""
-    if RADICALE_URL:
-        server = caldav_root(request)
-        try:
-            password = RADICALE_PASSWORD_FILE.read_text(encoding="ascii").strip()
-        except OSError:
-            password = ""
-        connection = (
-            _caldav_field("server", "Адрес сервера", f"{server}/")
-            + _caldav_field("login", "Логин", calendar_export.CALDAV_USER)
-            + (_caldav_field("password", "Пароль", password, is_password=True) if password else
-               '<p class="muted">Пароль CalDAV пока недоступен.</p>')
-        )
-        if urlsplit(server).hostname in {"localhost", "127.0.0.1", "::1"}:
-            connection += '<p class="muted">Этот адрес доступен только на компьютере, где запущен Radicale.</p>'
     disable = ('<form action="/admin/google/disable" method="post">'
                '<button class="danger">Отключить Google Таблицы</button></form>') if google else ""
     return f"""
 <div class="cards integration-cards">
     <section class="card">
         <h2>Radicale</h2><p class="state-pill" id="radicale-status" role="status">{e(statuses["radicale"])}</p>
-        <p class="muted">Используйте эти данные при добавлении аккаунта CalDAV в календарном приложении.</p>
-        {connection}
-        {'<p><a class="button quiet" href="/schedule#calendar">Календарь расписания</a></p>' if RADICALE_URL else ""}
-        <p id="copy-feedback" class="copy-feedback" role="status"></p>
+        {'<p><a class="button quiet" href="/schedule#calendar">Открыть календарь расписания</a></p>' if RADICALE_URL else ""}
     </section>
     <section class="card">
         <h2>Google Таблицы</h2><p class="state-pill" id="google-status" role="status">{e(statuses["google"])}</p>
@@ -348,8 +333,7 @@ def integrations_cards(request):
         {disable}
     </section>
 </div>
-<form action="/admin/publish" method="post"><button class="quiet">Повторить выгрузку из базы</button></form>
-<script>{admin_theme.COPY_FIELDS}{admin_theme.INTEGRATIONS_POLL}</script>
+<script>{admin_theme.INTEGRATIONS_POLL}</script>
 """
 
 

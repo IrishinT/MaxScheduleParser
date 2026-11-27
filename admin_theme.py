@@ -53,8 +53,7 @@ CSS = """
 .site .import-source button { display: block; margin-top: 16px; }
 .site .key-field { display: flex; gap: 8px; }
 .site .key-field button { flex: none; }
-.site .integration-cards { align-items: start; }
-.site .integration-cards .key-field input { background: #faf8fd; }
+.site .integration-cards { align-items: start; grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .site .integration-cards form + form { margin-top: 12px; }
 .site .copy-feedback { color: #145e43; font-size: 14px; margin: 0; }
 .site .copy-feedback:empty { display: none; }
@@ -70,6 +69,9 @@ CSS = """
   .site-nav:empty { display: none; }
   .site-nav a { padding: 8px 10px; }
   .site main { padding-top: 25px; }
+}
+@media (max-width: 680px) {
+  .site .integration-cards { grid-template-columns: minmax(0, 1fr); }
 }
 """
 
