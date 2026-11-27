@@ -1,73 +1,99 @@
+import hashlib
 import logging
-import os
 import threading
 from datetime import datetime
 
+import requests
 from apscheduler.schedulers.background import BackgroundScheduler
-from dotenv import load_dotenv
 
-from calendar_export import export_calendars  # <-- 1. Новый импорт
-from parser import collect_schedule_data
-from sheets import smart_update_sheet
-
-load_dotenv()
+import sheets
+import tstu
+from calendar_export import publish_radicale
+from parser import client, collect_templates
+from semesters import store
+from settings import INSTITUTION_ID, RADICALE_URL, TZ
 
 log = logging.getLogger(__name__)
-
-INSTITUTION_ID = int(os.getenv("INSTITUTION_ID", 84))
-SYNC_INTERVAL_HOURS = int(os.getenv("SYNC_INTERVAL_HOURS", 4))
-SYNC_WEEKS_AHEAD = int(os.getenv("SYNC_WEEKS_AHEAD", 2))
-
-_COMMON = ["Дата", "День недели", "№ пары", "Время", "Предмет", "Тип занятия"]
-HEADERS_GROUPS = ["Неделя", "Группа", *_COMMON, "Преподаватель", "Аудитория"]
-HEADERS_TEACHERS = ["Неделя", "Преподаватель", *_COMMON, "Группа", "Аудитория"]
-
-sync_state = {
-    "is_running": False,
-    "last_sync": "Никогда",
-    "last_status": "Ожидание",
-    "error_message": None,
-}
-
-lock = threading.Lock()
-scheduler = BackgroundScheduler()
+import_lock = threading.Lock()
+publish_lock = threading.Lock()
+import_state = {"running": False, "message": "", "error": False}
+publish_state = {}
 
 
-def execute_sync_job():
-    if not lock.acquire(blocking=False):
-        log.warning("Синхронизация уже выполняется, запуск пропущен")
-        return
+def reserve_import():
+    if not import_lock.acquire(blocking=False):
+        return False
+    import_state.update(running=True, message="Загружаем расписание…", error=False)
+    return True
 
-    sync_state.update(is_running=True, last_status="Выполняется", error_message=None)
 
+def import_semester(semester_id, start, end, sample, link, allow_empty_week):
+    saved = False
     try:
-        log.info("Синхронизация запущена")
-        grp_rows, tch_rows, dates = collect_schedule_data(INSTITUTION_ID, weeks_count=SYNC_WEEKS_AHEAD)
-
-        export_calendars(grp_rows, tch_rows, dates)
-
-        smart_update_sheet("Расписание групп", HEADERS_GROUPS, grp_rows, dates)
-        smart_update_sheet("Расписание преподавателей", HEADERS_TEACHERS, tch_rows, dates)
-
-        sync_state["last_sync"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        sync_state["last_status"] = "Успешно"
-        log.info("Синхронизация завершена: групп %d, преподавателей %d", len(grp_rows), len(tch_rows))
-    except Exception as e:
-        sync_state["last_status"] = "Ошибка"
-        sync_state["error_message"] = str(e)
-        log.exception("Синхронизация завершилась ошибкой")
+        if sample is None:
+            templates = tstu.collect_templates()
+        else:
+            if link:
+                client.auth_by_init_data(link)
+            templates = collect_templates(INSTITUTION_ID, start, sample, allow_empty_week)
+        store.save(semester_id, start, end, sample, templates)
+        saved = True
+        import_state.update(message="Семестр сохранён. Расписание доступно для просмотра и скачивания.", error=False)
+    except requests.RequestException:
+        message = (
+            "Сайт ТвГТУ недоступен. Повторите импорт позже или воспользуйтесь резервной загрузкой через Max."
+            if sample is None else "Не удалось связаться с Max. Повторите импорт позже."
+        )
+        import_state.update(message=message, error=True)
+    except ValueError as exc:
+        fallback = " Можно воспользоваться резервной загрузкой через Max." if sample is None else ""
+        import_state.update(message=str(exc) + fallback, error=True)
+    except Exception:
+        log.exception("Не удалось импортировать семестр")
+        import_state.update(message="Не удалось сохранить расписание. Подробности в журнале приложения.", error=True)
     finally:
-        sync_state["is_running"] = False
-        lock.release()
+        import_state["running"] = False
+        import_lock.release()
+    if saved:
+        publish_saved()
+
+
+def publish_saved(force: bool = False):
+    if not publish_lock.acquire(blocking=False):
+        return
+    try:
+        semesters = store.list()
+        if not semesters:
+            return
+        revision = hashlib.sha256("|".join(semester.revision for semester in semesters).encode()).hexdigest()
+        targets = []
+        if RADICALE_URL:
+            targets.append(("Radicale", publish_radicale))
+        if sheets.configured():
+            targets.append(("Google Таблицы", sheets.publish_google))
+        for name, publish in targets:
+            try:
+                target_revision = revision
+                if name == "Google Таблицы":
+                    target_revision += sheets.configuration_revision()
+                first_calendar_check = name == "Radicale" and name not in publish_state
+                if not (force or first_calendar_check) and store.published(name, target_revision):
+                    publish_state[name] = "Актуально"
+                    continue
+                publish_state[name] = "Обновляется…"
+                publish(semesters)
+                store.mark_published(name, target_revision)
+                publish_state[name] = "Актуально"
+            except Exception:
+                store.clear_publication(name)
+                publish_state[name] = "Ошибка выгрузки. Повторим из локальной базы."
+                log.exception("Не удалось обновить %s", name)
+    finally:
+        publish_lock.release()
 
 
 def start_scheduler():
-    scheduler.add_job(
-        execute_sync_job,
-        trigger="interval",
-        hours=SYNC_INTERVAL_HOURS,
-        id="schedule_sync_job",
-        replace_existing=True,
-    )
+    scheduler = BackgroundScheduler(timezone=TZ)
+    scheduler.add_job(publish_saved, "interval", minutes=2, next_run_time=datetime.now(TZ))
     scheduler.start()
-    log.info("Планировщик запущен, интервал: %d ч", SYNC_INTERVAL_HOURS)
+    return scheduler

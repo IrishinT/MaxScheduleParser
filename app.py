@@ -1,350 +1,290 @@
-# app.py
-import html
+import hashlib
+import hmac
 import logging
 import os
 import secrets
+import time
 from contextlib import asynccontextmanager
-from typing import Literal, Optional
-from urllib.parse import quote
+from datetime import date
+from pathlib import Path
+from typing import Literal
+from urllib.parse import urlencode, urlsplit
 
-from dotenv import load_dotenv
-from fastapi import BackgroundTasks, Depends, FastAPI, Form, Header, HTTPException, Request, status
-from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
+from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Response
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 import calendar_export
+import sheets
 import sync_service
+import web_pages
+from excel_export import build_workbook
 from parser import client
-
-load_dotenv()
+from semesters import KINDS, default_semester, source_week, store, validate_period
+from settings import ADMIN_USERNAME, PUBLIC_SCHEDULE, admin_password, persistent_secret, sync_api_key
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-
-ADMIN_USERNAME = os.getenv("ADMIN_USERNAME", "admin")
-ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "super_secret_password_123")
-SYNC_API_KEY = os.getenv("SYNC_API_KEY", "my_super_secret_tampermonkey_key_999")
-INSTITUTION_ID = int(os.getenv("INSTITUTION_ID", 84))
-GOOGLE_SHEET_ID = os.getenv("GOOGLE_SHEET_ID", "")
+log = logging.getLogger(__name__)
+COOKIE = "schedule_admin"
+COOKIE_AGE = 7 * 24 * 60 * 60
+USERSCRIPT = Path(__file__).with_name("Max Auto-Sync Schedule-2.0.user(1).js")
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    sync_service.start_scheduler()
-    yield
-    sync_service.scheduler.shutdown()
+    store.initialize()
+    admin_password()
+    sync_api_key()
+    persistent_secret("cookie-key")
+    setup_url = os.getenv("SETUP_URL")
+    app.state.setup_key = secrets.token_urlsafe(32)
+    app.state.setup_expires = time.monotonic() + 3600
+    if setup_url:
+        log.info("Откройте панель настройки в браузере: %s/setup#%s", setup_url.rstrip("/"), app.state.setup_key)
+    scheduler = sync_service.start_scheduler()
+    try:
+        yield
+    finally:
+        scheduler.shutdown(wait=False)
 
 
 app = FastAPI(title="Max Schedule Sync", lifespan=lifespan)
-security = HTTPBasic()
+security = HTTPBasic(auto_error=False)
 
 
 class QuickSyncRequest(BaseModel):
-    link: str
+    link: str = Field(min_length=1, max_length=20000)
 
 
-def verify_credentials(credentials: HTTPBasicCredentials = Depends(security)):
-    correct_user = secrets.compare_digest(credentials.username, ADMIN_USERNAME)
-    correct_pass = secrets.compare_digest(credentials.password, ADMIN_PASSWORD)
-    if not (correct_user and correct_pass):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Неверный логин или пароль",
-            headers={"WWW-Authenticate": "Basic"},
-        )
-    return credentials.username
+def _equals(a: str, b: str) -> bool:
+    return secrets.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
 
 
-def verify_api_key(x_api_key: str = Header(..., alias="X-API-Key")):
-    if not secrets.compare_digest(x_api_key, SYNC_API_KEY):
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Неверный API-ключ")
-    return x_api_key
-
-PAGE_CSS = """
-:root {
-    --bg: #fafafa; --card: #ffffff; --text: #18181b; --muted: #71717a;
-    --line: #e4e4e7; --input: #ffffff;
-    --btn: #18181b; --btn-text: #ffffff;
-    --ok: #16a34a; --err: #dc2626; --run: #2563eb;
-    --ok-bg: #f0fdf4; --err-bg: #fef2f2; --info-bg: #eff6ff;
-}
-@media (prefers-color-scheme: dark) {
-    :root {
-        --bg: #09090b; --card: #111113; --text: #fafafa; --muted: #a1a1aa;
-        --line: #27272a; --input: #09090b;
-        --btn: #fafafa; --btn-text: #09090b;
-        --ok: #4ade80; --err: #f87171; --run: #60a5fa;
-        --ok-bg: #0f1f15; --err-bg: #231212; --info-bg: #0f172a;
-    }
-}
-* { box-sizing: border-box; }
-body {
-    margin: 0; min-height: 100vh; padding: 48px 16px;
-    background: var(--bg); color: var(--text);
-    font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
-    -webkit-font-smoothing: antialiased;
-}
-main { max-width: 440px; margin: 0 auto; }
-header { margin-bottom: 24px; }
-h1 { margin: 0; font-size: 20px; font-weight: 600; letter-spacing: -0.01em; }
-header p { margin: 2px 0 0; color: var(--muted); font-size: 14px; }
-
-.notice {
-    padding: 10px 14px; margin-bottom: 16px; border-radius: 10px;
-    font-size: 14px; border: 1px solid var(--line); word-break: break-word;
-}
-.notice.ok   { background: var(--ok-bg);   border-color: transparent; color: var(--ok); }
-.notice.err  { background: var(--err-bg);  border-color: transparent; color: var(--err); }
-.notice.info { background: var(--info-bg); border-color: transparent; color: var(--run); }
-
-.card {
-    background: var(--card); border: 1px solid var(--line);
-    border-radius: 14px; padding: 4px 20px;
-}
-section { padding: 16px 0; border-bottom: 1px solid var(--line); }
-section:last-child { border-bottom: 0; }
-.title {
-    margin: 0 0 8px; font-size: 12px; font-weight: 500;
-    text-transform: uppercase; letter-spacing: .06em; color: var(--muted);
-}
-.row { display: flex; justify-content: space-between; gap: 16px; padding: 4px 0; }
-.row span:first-child { color: var(--muted); }
-.row span:last-child { text-align: right; font-variant-numeric: tabular-nums; }
-
-.status { display: inline-flex; align-items: center; gap: 8px; }
-.dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
-.dot.ok  { background: var(--ok); }
-.dot.err { background: var(--err); }
-.dot.run { background: var(--run); animation: pulse 1.4s ease-in-out infinite; }
-@keyframes pulse { 50% { opacity: .3; } }
-
-.error-text { margin-top: 8px; font-size: 13px; color: var(--err); word-break: break-word; }
-
-input[type=text] {
-    width: 100%; padding: 10px 12px; margin-bottom: 10px;
-    font: inherit; color: var(--text); background: var(--input);
-    border: 1px solid var(--line); border-radius: 10px; outline: none;
-    transition: border-color .15s, box-shadow .15s;
-}
-input[type=text]::placeholder { color: var(--muted); }
-input[type=text]:focus { border-color: var(--muted); box-shadow: 0 0 0 3px color-mix(in srgb, var(--muted) 20%, transparent); }
-
-.btn {
-    display: block; width: 100%; padding: 10px 14px; text-align: center;
-    font: inherit; font-weight: 500; text-decoration: none; cursor: pointer;
-    border-radius: 10px; border: 1px solid transparent;
-    background: var(--btn); color: var(--btn-text);
-    transition: opacity .15s, background .15s;
-}
-.btn:hover { opacity: .88; }
-.btn:disabled { opacity: .4; cursor: not-allowed; }
-.btn.ghost { background: transparent; color: var(--text); border-color: var(--line); }
-.btn.ghost:hover { background: var(--bg); opacity: 1; }
-
-.actions { display: grid; gap: 8px; }
-
-.list { list-style: none; margin: 0; padding: 0; max-height: 240px; overflow-y: auto; }
-.list li { display: flex; align-items: center; gap: 14px; padding: 6px 0; }
-.list li[hidden] { display: none; }
-.list li span { flex: 1; }
-.list a { color: var(--muted); font-size: 13px; text-decoration: none; }
-.list a:hover { color: var(--text); }
-"""
-
-FILTER_JS = """
-const q = document.getElementById('q');
-q.addEventListener('input', () => {
-    const v = q.value.trim().toLowerCase();
-    document.querySelectorAll('li[data-name]').forEach(li => li.hidden = !li.dataset.name.includes(v));
-});
-"""
-
-NOTICES = {
-    "saved": ("ok", "Токен сохранён"),
-    "started": ("ok", "Синхронизация запущена"),
-    "already_running": ("info", "Синхронизация уже выполняется"),
-}
+def _signature(expires: str) -> str:
+    return hmac.new(persistent_secret("cookie-key").encode(), expires.encode(), hashlib.sha256).hexdigest()
 
 
-def _page(title: str, body: str, head: str = "") -> str:
-    return f"""<!DOCTYPE html>
-<html lang="ru">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1">
-    {head}
-    <title>{title}</title>
-    <style>{PAGE_CSS}</style>
-</head>
-<body>
-{body}
-</body>
-</html>"""
-
-
-def _row(label: str, value: str) -> str:
-    return f'<div class="row"><span>{label}</span><span>{value}</span></div>'
-
-
-def _status(kind: str, text: str) -> str:
-    return f'<span class="status"><i class="dot {kind}"></i>{html.escape(str(text))}</span>'
-
-
-def render_panel(status_key: Optional[str], msg: Optional[str]) -> str:
-    session = client.session_data
-    state = sync_service.sync_state
-    has_token = bool(session.get("auth_token"))
-    running = bool(state["is_running"])
-    esc = lambda v: html.escape(str(v))
-
-    notice = ""
-    if status_key == "error":
-        notice = f'<div class="notice err">{esc(msg or "Не удалось сохранить токен")}</div>'
-    elif status_key in NOTICES:
-        kind, text = NOTICES[status_key]
-        notice = f'<div class="notice {kind}">{text}</div>'
-
-    token_status = _status("ok", "Активен") if has_token else _status("err", "Требуется вход")
-
-    if running:
-        sync_status = _status("run", "Выполняется")
-    elif state["last_status"] == "Ошибка":
-        sync_status = _status("err", "Ошибка")
-    else:
-        sync_status = _status("ok", state["last_status"])
-
-    error_block = (
-        f'<div class="error-text">{esc(state["error_message"])}</div>'
-        if state["error_message"] else ""
+def _has_cookie(request: Request) -> bool:
+    expires, _, signature = request.cookies.get(COOKIE, "").partition(".")
+    return expires.isascii() and expires.isdecimal() and len(expires) <= 12 and (
+        int(expires) > time.time() and _equals(signature, _signature(expires))
     )
 
-    sheet_btn = (
-        f'<a class="btn ghost" target="_blank" rel="noopener" '
-        f'href="https://docs.google.com/spreadsheets/d/{esc(GOOGLE_SHEET_ID)}">Открыть таблицу ↗</a>'
-        if GOOGLE_SHEET_ID else ""
-    )
 
-    refresh = '<meta http-equiv="refresh" content="5">' if running else ""
-    sync_label = "Синхронизация идёт…" if running else "Синхронизировать сейчас"
-    disabled = "disabled" if running else ""
-
-    body = f"""<main>
-    <header>
-        <h1>Расписание</h1>
-        <p>Синхронизация с Google Таблицей и календарями</p>
-    </header>
-
-    {notice}
-
-    <div class="card">
-        <section>
-            <h2 class="title">Токен</h2>
-            {_row("Статус", token_status)}
-            {_row("Обновлён", esc(session.get("updated_at", "никогда")))}
-        </section>
-
-        <section>
-            <h2 class="title">Синхронизация</h2>
-            {_row("Статус", sync_status)}
-            {_row("Последняя", esc(state["last_sync"]))}
-            {_row("Расписание", f"каждые {sync_service.SYNC_INTERVAL_HOURS} ч · {sync_service.SYNC_WEEKS_AHEAD} нед.")}
-            {error_block}
-        </section>
-
-        <section>
-            <h2 class="title">Новый токен</h2>
-            <form action="/update-link" method="post">
-                <input type="text" name="link" placeholder="Ссылка WebAppData" required autocomplete="off">
-                <button class="btn" type="submit">Сохранить</button>
-            </form>
-        </section>
-
-        <section class="actions">
-            <form action="/trigger-sync" method="post">
-                <button class="btn" type="submit" {disabled}>{sync_label}</button>
-            </form>
-            <a class="btn ghost" href="/calendars">Календари</a>
-            {sheet_btn}
-        </section>
-    </div>
-</main>"""
-
-    return _page("Расписание", body, refresh)
-
-
-def render_calendars(host: str) -> str:
-    host = html.escape(host)
-
-    def block(kind: str, title: str) -> str:
-        items = "".join(
-            f'<li data-name="{html.escape(n.lower())}"><span>{html.escape(n)}</span>'
-            f'<a href="webcal://{host}/calendar/{kind}/{quote(n)}.ics">Подписаться</a>'
-            f'<a href="/calendar/{kind}/{quote(n)}.ics">.ics</a></li>'
-            for n in calendar_export.list_names(kind)
-        ) or "<li>Пока пусто</li>"
-        return f'<section><h2 class="title">{title}</h2><ul class="list">{items}</ul></section>'
-
-    body = f"""<main>
-    <header>
-        <h1>Календари</h1>
-        <p>Подпишитесь, и расписание будет обновляться само</p>
-    </header>
-    <input type="text" id="q" placeholder="Группа или преподаватель" autocomplete="off">
-    <div class="card">
-        {block("groups", "Группы")}
-        {block("teachers", "Преподаватели")}
-    </div>
-</main>
-<script>{FILTER_JS}</script>"""
-
-    return _page("Календари", body)
-
-@app.post("/api/quick-sync")
-def quick_sync(data: QuickSyncRequest, _: str = Depends(verify_api_key)):
-    """Обновление токена расширением Tampermonkey"""
+def same_origin(request: Request):
+    origin = request.headers.get("Origin")
     try:
-        session = client.auth_by_init_data(data.link)
-        return {"status": "success", "message": "Токены обновлены", "updated_at": session["updated_at"]}
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        origin_host = urlsplit(origin).netloc.lower() if origin is not None else None
+    except ValueError:
+        raise HTTPException(403, "Откройте форму с адреса приложения.") from None
+    if request.headers.get("Sec-Fetch-Site") == "cross-site" or (
+        origin_host is not None and origin_host != request.url.netloc.lower()
+    ):
+        raise HTTPException(403, "Откройте форму с адреса приложения.")
+
+
+def verify_credentials(request: Request, credentials: HTTPBasicCredentials | None = Depends(security)):
+    if request.method == "POST":
+        same_origin(request)
+    if _has_cookie(request) or (
+        credentials and _equals(credentials.username, ADMIN_USERNAME) and _equals(credentials.password, admin_password())
+    ):
+        return
+    raise HTTPException(401, "Требуется вход администратора.", headers={"WWW-Authenticate": "Basic"})
+
+
+async def _schedule_access(request: Request, credentials: HTTPBasicCredentials | None = Depends(security)):
+    if not PUBLIC_SCHEDULE:
+        verify_credentials(request, credentials)
+
+
+def _admin_redirect(semester_id=None, notice=None, error=False, draft=None):
+    params = dict(draft or {})
+    if semester_id:
+        params["semester"] = semester_id
+    if notice:
+        params["notice"] = notice
+    if error:
+        params["error"] = "1"
+        if not semester_id:
+            params["new"] = "1"
+    query = "?" + urlencode(params) if params else ""
+    return RedirectResponse("/admin" + query, status_code=303)
+
+
+@app.get("/setup", response_class=HTMLResponse)
+def setup_page():
+    return HTMLResponse(web_pages.setup_page(), headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
+
+
+@app.post("/setup")
+def setup_login(request: Request, code: str = Form(...)):
+    same_origin(request)
+    if time.monotonic() > app.state.setup_expires or not _equals(code, app.state.setup_key):
+        raise HTTPException(403, "Ссылка настройки недействительна.")
+    expires = str(int(time.time()) + COOKIE_AGE)
+    response = Response(status_code=204)
+    response.set_cookie(COOKIE, f"{expires}.{_signature(expires)}", max_age=COOKIE_AGE,
+                        httponly=True, samesite="strict", secure=request.url.scheme == "https")
+    return response
 
 
 @app.get("/", response_class=HTMLResponse)
-def admin_panel(
-    status: Optional[str] = None,
-    msg: Optional[str] = None,
-    _: str = Depends(verify_credentials),
-):
-    return render_panel(status, msg)
+def home():
+    return RedirectResponse("/schedule" if PUBLIC_SCHEDULE else "/admin", status_code=303)
+
+
+@app.get("/admin", response_class=HTMLResponse)
+def admin_panel(request: Request, semester: int | None = None, new: bool = False, notice: str = "",
+                error: bool = False, _=Depends(verify_credentials)):
+    semesters = store.list()
+    draft = request.query_params
+    if semester:
+        selected = next((item for item in semesters if item.id == semester), None)
+    elif "draft_start" in draft or "draft_end" in draft:
+        selected = next((item for item in semesters if item.start.isoformat() == draft.get("draft_start")
+                         and item.end.isoformat() == draft.get("draft_end")), None)
+    else:
+        selected = default_semester(semesters)
+    page = web_pages.admin_page(request, semesters, None if new else selected, notice, error)
+    return HTMLResponse(page, headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
 
 
 @app.post("/update-link")
-def update_link(link: str = Form(...), _: str = Depends(verify_credentials)):
+def update_link(link: str = Form(..., max_length=20000), _=Depends(verify_credentials)):
     try:
         client.auth_by_init_data(link)
-        return RedirectResponse(url="/?status=saved", status_code=303)
-    except Exception as e:
-        return RedirectResponse(url=f"/?status=error&msg={quote(str(e)[:200])}", status_code=303)
+        return _admin_redirect(notice="Токен Max сохранён.")
+    except ValueError as exc:
+        return _admin_redirect(notice=str(exc), error=True)
+    except Exception:
+        log.exception("Не удалось обновить токен Max")
+        return _admin_redirect(notice="Не удалось связаться с Max. Повторите попытку позже.", error=True)
+
+
+@app.post("/api/quick-sync")
+def quick_sync(data: QuickSyncRequest, x_api_key: str = Header(default="")):
+    if not _equals(x_api_key, sync_api_key()):
+        raise HTTPException(403, "Неверный API-ключ.")
+    try:
+        session = client.auth_by_init_data(data.link)
+        return {"status": "success", "message": "Токены обновлены", "updated_at": session["updated_at"]}
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except Exception as exc:
+        log.exception("Не удалось обновить токен Max")
+        raise HTTPException(502, "Не удалось связаться с Max.") from exc
 
 
 @app.post("/trigger-sync")
-def trigger_sync(background_tasks: BackgroundTasks, _: str = Depends(verify_credentials)):
-    """Кнопка ручного запуска синхронизации"""
-    if sync_service.sync_state["is_running"]:
-        return RedirectResponse(url="/?status=already_running", status_code=303)
+def trigger_sync(
+    tasks: BackgroundTasks, semester_id: int | None = Form(None), start: date | None = Form(None),
+    end: date | None = Form(None), sample: date | None = Form(None), link: str = Form("", max_length=20000),
+    allow_empty_week: bool = Form(False), source: Literal["tstu", "max"] | None = Form(None),
+    _=Depends(verify_credentials),
+):
+    link = link.strip()
+    use_max = source == "max" or (source is None and bool(link))
+    if start is None and end is None:
+        selected = store.get(semester_id) if semester_id is not None else default_semester(store.list())
+        if selected:
+            semester_id, start, end = selected.id, selected.start, selected.end
+            if sample is None:
+                sample = selected.sample
+    draft = {f"draft_{field}": value.isoformat() for field, value in (
+        ("start", start), ("end", end), ("sample", sample),
+    ) if value is not None}
+    try:
+        if start is None or end is None:
+            raise ValueError("Укажите начало и конец семестра.")
+        validate_period(start, end)
+        store.check_period(semester_id, start, end)
+        if use_max:
+            sample = source_week(start, end, sample)
+            if not link and not client.session_data.get("auth_token"):
+                raise ValueError("Вставьте свежие WebAppData из Max или передайте токен через Tampermonkey.")
+        else:
+            sample = None
+    except ValueError as exc:
+        return _admin_redirect(semester_id, str(exc), error=True, draft=draft)
+    if sync_service.reserve_import():
+        tasks.add_task(sync_service.import_semester, semester_id, start, end, sample, link, allow_empty_week)
+    return _admin_redirect(semester_id, draft=draft)
 
-    background_tasks.add_task(sync_service.execute_sync_job)
-    return RedirectResponse(url="/?status=started", status_code=303)
+
+@app.post("/admin/google")
+def configure_google(tasks: BackgroundTasks, sheet: str = Form(...),
+                     credentials: UploadFile = File(...), _=Depends(verify_credentials)):
+    try:
+        contents = credentials.file.read(64 * 1024 + 1)
+        if len(contents) > 64 * 1024:
+            raise ValueError("JSON-ключ должен быть меньше 64 КБ.")
+        sheets.save_config(sheet, contents)
+    except ValueError as exc:
+        return _admin_redirect(notice=str(exc), error=True)
+    tasks.add_task(sync_service.publish_saved)
+    return _admin_redirect(notice="Настройки Google Таблиц сохранены.")
 
 
-@app.get("/calendars", response_class=HTMLResponse)
+@app.post("/admin/google/disable")
+def disable_google(_=Depends(verify_credentials)):
+    sheets.disable()
+    return _admin_redirect(notice="Экспорт в Google Таблицы отключён.")
+
+
+@app.post("/admin/publish")
+def retry_publication(tasks: BackgroundTasks, _=Depends(verify_credentials)):
+    tasks.add_task(sync_service.publish_saved, True)
+    return _admin_redirect(notice="Запрошено обновление из локальной базы.")
+
+
+@app.get("/max-schedule.user.js")
+def userscript():
+    return FileResponse(USERSCRIPT, media_type="application/javascript; charset=utf-8")
+
+
+@app.get("/schedule", response_class=HTMLResponse)
+def public_schedule(semester: int | None = None, entity: str = "", week: date | None = None):
+    if not PUBLIC_SCHEDULE:
+        raise HTTPException(404, "Публичное расписание отключено.")
+    return web_pages.schedule_page(store.list(), semester, entity, week, public=True)
+
+
+@app.get("/admin/schedule", response_class=HTMLResponse)
+def admin_schedule(semester: int | None = None, entity: str = "",
+                   week: date | None = None, _=Depends(verify_credentials)):
+    return web_pages.schedule_page(store.list(), semester, entity, week, public=False)
+
+
+@app.get("/schedule/{semester_id}.xlsx", dependencies=[Depends(_schedule_access)])
+def download_excel(semester_id: int):
+    semester = store.get(semester_id)
+    if not semester:
+        raise HTTPException(404, "Семестр не найден.")
+    return Response(build_workbook(semester).getvalue(),
+                    media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    headers={"Content-Disposition": f'attachment; filename="schedule-{semester.start}.xlsx"'})
+
+
+@app.get("/calendars", response_class=HTMLResponse, dependencies=[Depends(_schedule_access)])
 def calendars_page(request: Request):
-    return render_calendars(request.url.netloc)
+    return web_pages.calendar_page(request, store.list())
 
 
-@app.get("/calendar/{kind}/{name}.ics")
-def calendar_feed(kind: Literal["groups", "teachers"], name: str):
-    path = calendar_export.path_for(kind, name)
-    if not path.is_file():
-        raise HTTPException(status_code=404, detail="Календарь не найден")
-    return FileResponse(path, media_type="text/calendar; charset=utf-8")
+@app.get("/calendar/{kind}/{name:path}.ics", dependencies=[Depends(_schedule_access)])
+def calendar_feed(kind: str, name: str):
+    if kind not in KINDS:
+        raise HTTPException(404, "Календарь не найден.")
+    semesters = store.list()
+    names = {item for semester in semesters for item in semester.names(kind)}
+    title = name if name in names else next(
+        (item for item in sorted(names) if calendar_export.legacy_feed(kind, item).stem == name), None,
+    )
+    if title is not None:
+        events = calendar_export.calendar_events(semesters, kind, title).get(title, [])
+        return Response(calendar_export.as_ical(title, events), media_type="text/calendar; charset=utf-8")
+    path = calendar_export.legacy_feed(kind, name)
+    if path.is_file():
+        return FileResponse(path, media_type="text/calendar; charset=utf-8")
+    raise HTTPException(404, "Календарь не найден.")

@@ -2,59 +2,67 @@ import json
 import os
 import time
 import urllib.parse
-from datetime import datetime, timedelta
+from datetime import date, datetime
+from pathlib import Path
+from threading import RLock
+
 import requests
 
+from semesters import CYCLE, DAY, monday, sort_templates
+from settings import DATA_DIR, TZ, write_private_file
+
 API_BASE = "https://schedule.vk-apps.com"
-SESSION_FILE = "session.json"
+SESSION_FILE = Path(os.getenv("SESSION_FILE") or DATA_DIR / "session.json")
 
 
 class ScheduleClient:
     """Универсальный клиент API с автоматическим обновлением токена."""
 
     def __init__(self):
+        self.lock = RLock()
         self.session = requests.Session()
         self.session.headers.update({"User-Agent": "Mozilla/5.0"})
         self.session_data = self._load_session()
 
     def _load_session(self) -> dict:
-        if os.path.exists(SESSION_FILE):
+        for path in (SESSION_FILE, Path("session.json")):
             try:
-                with open(SESSION_FILE, "r", encoding="utf-8") as f:
-                    return json.load(f)
-            except Exception:
-                return {}
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return data
+            except (OSError, ValueError):
+                continue
         return {}
 
     def _save_session(self):
-        with open(SESSION_FILE, "w", encoding="utf-8") as f:
-            json.dump(self.session_data, f, indent=2, ensure_ascii=False)
+        write_private_file(SESSION_FILE, json.dumps(self.session_data, ensure_ascii=False))
 
     def auth_by_init_data(self, raw_link: str) -> dict:
         """Авторизация по ссылке / WebAppData из браузера."""
         text = raw_link.strip()
-        for marker in ("#WebAppData=", "WebAppData="):
-            if marker in text:
-                text = text.split(marker)[1].split("&")[0]
-                break
-        init_data = urllib.parse.unquote(text) if "%" in text else text
-
-        resp = self.session.post(
-            f"{API_BASE}/v1/auth",
-            json={"init_data": init_data, "timezone": "Europe/Moscow"},
-            timeout=10
-        )
-        if resp.status_code != 200:
-            raise Exception(f"Ошибка авторизации ({resp.status_code}): {resp.text}")
-
-        data = resp.json()
-        self.session_data = {
-            "auth_token": data.get("auth_token") or data.get("token"),
-            "refresh_token": data.get("refresh_token"),
-            "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        }
-        self._save_session()
-        return self.session_data
+        if "WebAppData=" in text:
+            text = urllib.parse.unquote(text.split("WebAppData=", 1)[1].split("&", 1)[0])
+        elif "=" not in text:
+            text = urllib.parse.unquote(text)
+        with self.lock:
+            resp = self.session.post(
+                f"{API_BASE}/v1/auth",
+                json={"init_data": text, "timezone": "Europe/Moscow"},
+                timeout=10,
+            )
+            if resp.status_code != 200:
+                raise ValueError(f"Max отклонил WebAppData ({resp.status_code}). Откройте мини-приложение заново.")
+            data = resp.json()
+            token = data.get("auth_token") or data.get("token")
+            if not token:
+                raise ValueError("Max не вернул токен. Проверьте WebAppData.")
+            self.session_data = {
+                "auth_token": token,
+                "refresh_token": data.get("refresh_token"),
+                "updated_at": datetime.now(TZ).strftime("%Y-%m-%d %H:%M:%S"),
+            }
+            self._save_session()
+            return self.session_data
 
     def _refresh_token(self) -> str:
         ref_token = self.session_data.get("refresh_token")
@@ -71,16 +79,22 @@ class ScheduleClient:
 
         data = resp.json()
         new_token = data.get("auth_token") or data.get("token")
+        if not new_token:
+            raise ValueError("Max не вернул новый токен. Вставьте свежие WebAppData.")
         self.session_data.update({
             "auth_token": new_token,
             "refresh_token": data.get("refresh_token", ref_token),
-            "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "updated_at": datetime.now(TZ).strftime("%Y-%m-%d %H:%M:%S"),
         })
         self._save_session()
         return new_token
 
     def request(self, method: str, endpoint: str, **kwargs) -> requests.Response:
         """Централизованный вызов API с авто-рефрешем при истечении токена (401)."""
+        with self.lock:
+            return self._request(method, endpoint, **kwargs)
+
+    def _request(self, method: str, endpoint: str, **kwargs) -> requests.Response:
         token = self.session_data.get("auth_token")
         if not token:
             raise Exception("Токен отсутствует! Выполните вход через админку.")
@@ -95,6 +109,8 @@ class ScheduleClient:
             headers["Authorization"] = f"Bearer {self._refresh_token()}"
             resp = self.session.request(method, url, headers=headers, **kwargs)
 
+        if resp.status_code != 200:
+            raise ValueError(f"Max не вернул расписание ({resp.status_code}). Проверьте токен и ID заведения.")
         return resp
 
     def get_all_entities(self, institution_id: int, entity_name: str) -> list:
@@ -103,9 +119,9 @@ class ScheduleClient:
         while True:
             resp = self.request("GET", f"/v1/institutions/{institution_id}/{entity_name}",
                                 params={"limit": limit, "offset": offset}, timeout=10)
-            if resp.status_code != 200:
-                break
             batch = resp.json()
+            if not isinstance(batch, list):
+                raise ValueError("Max вернул список групп или преподавателей в неизвестном формате.")
             if not batch:
                 break
             entities.extend(batch)
@@ -123,23 +139,20 @@ class ScheduleClient:
             "date_from": date_from,
             "date_to": date_to
         }, timeout=10)
-        return resp.json() if resp.status_code == 200 else []
+        days = resp.json()
+        if not isinstance(days, list):
+            raise ValueError("Max вернул расписание в неизвестном формате.")
+        return days
 
 
 client = ScheduleClient()
 
 
-def _parse_schedule_days(raw_days: list, entity_type_label: str, target_name: str) -> list:
-    """Разбор расписания в плоские строки для записи."""
-    days_map = {0: "Пн", 1: "Вт", 2: "Ср", 3: "Чт", 4: "Пт", 5: "Сб", 6: "Вс"}
-    rows = []
-
-    for day in (raw_days or []):
-        date_str = day.get("date", "")
-        try:
-            day_name = days_map.get(datetime.strptime(date_str, "%Y-%m-%d").weekday(), "")
-        except Exception:
-            day_name = ""
+def _parse_schedule_days(raw_days, entity_type, target_name, anchor, sample):
+    for day in raw_days:
+        when = date.fromisoformat(day["date"])
+        if not sample <= when < sample + CYCLE:
+            continue
 
         for slot in (day.get("slots") or []):
             slot_num = slot.get("slot_number", "")
@@ -147,7 +160,7 @@ def _parse_schedule_days(raw_days: list, entity_type_label: str, target_name: st
             time_str = f"{t.get('start', '')} - {t.get('end', '')}" if t.get("start") else ""
 
             for ev in (slot.get("events") or []):
-                ev_type = (ev.get("type") or {}).get("name", "")
+                ev_type = (ev.get("type") or {}).get("name") or ""
                 rooms = [
                     f"{r.get('name', '')} ({r.get('building', {}).get('name', '')})"
                     if (r.get("building") or {}).get("name") else r.get("name", "")
@@ -156,59 +169,30 @@ def _parse_schedule_days(raw_days: list, entity_type_label: str, target_name: st
                 teachers = [t.get("name", "") for t in (ev.get("teachers") or [])]
                 groups = [g.get("name", "") for g in ((ev.get("groups") or []) + (ev.get("sub_groups") or []))]
 
-                rows.append([
+                yield [
                     target_name,
-                    date_str,
-                    day_name,
+                    (when - anchor).days % 14,
                     slot_num,
                     time_str,
-                    ev.get("name", ""),
+                    ev.get("name") or "",
                     ev_type,
-                    ", ".join(filter(None, teachers if entity_type_label == "group" else groups)),
+                    ", ".join(filter(None, teachers if entity_type == "group" else groups)),
                     ", ".join(filter(None, rooms))
-                ])
-    return rows
+                ]
 
 
-def collect_schedule_data(institution_id: int, weeks_count: int = 2):
-    """Сбор расписания всех групп и преподавателей на N недель вперед."""
-    today = datetime.now()
-    start_week = today - timedelta(days=today.weekday())
-    date_from = start_week.strftime("%Y-%m-%d")
-    date_to = (start_week + timedelta(days=(weeks_count * 7) - 1)).strftime("%Y-%m-%d")
-
-    cur = start_week
-    updated_dates = set()
-    while cur <= (start_week + timedelta(days=(weeks_count * 7) - 1)):
-        updated_dates.add(cur.strftime("%Y-%m-%d"))
-        cur += timedelta(days=1)
-
+def collect_templates(institution_id: int, start: date, sample: date, allow_empty_week: bool = False):
+    anchor = monday(start)
+    last = sample + CYCLE - DAY
     results = {"groups": [], "teachers": []}
-    tasks = [
-        ("groups", "group", "Преподаватель"),
-        ("teachers", "teacher", "Группа")
-    ]
-
-    for api_type, entity_type, _ in tasks:
-        items = client.get_all_entities(institution_id, api_type)
-        all_rows = []
-
-        for item in items:
-            try:
-                raw = client.get_schedule(entity_type, item["id"], date_from, date_to)
-                rows = _parse_schedule_days(raw, entity_type, item["name"])
-
-                for r in rows:
-                    row_dt = datetime.strptime(r[1], "%Y-%m-%d")
-                    w_start = row_dt - timedelta(days=row_dt.weekday())
-                    w_end = w_start + timedelta(days=6)
-                    week_label = f"{w_start.strftime('%d.%m')} — {w_end.strftime('%d.%m')}"
-
-                    all_rows.append([week_label] + r)
-            except Exception as e:
-                print(f"Ошибка выгрузки {item.get('name')}: {e}")
+    for kind, entity_type in (("groups", "group"), ("teachers", "teacher")):
+        for item in client.get_all_entities(institution_id, kind):
+            raw = client.get_schedule(entity_type, item["id"], sample.isoformat(), last.isoformat())
+            results[kind].extend(_parse_schedule_days(raw, entity_type, item["name"], anchor, sample))
             time.sleep(0.08)
-
-        results[api_type] = all_rows
-
-    return results["groups"], results["teachers"], updated_dates
+    colors = {row[1] // 7 for rows in results.values() for row in rows}
+    if not colors:
+        raise ValueError("За эти даты Max не вернул занятий. Выберите две учебные недели.")
+    if len(colors) < 2 and not allow_empty_week:
+        raise ValueError("Одна из недель пуста. Проверьте даты или разрешите импорт пустой недели.")
+    return sort_templates(results)

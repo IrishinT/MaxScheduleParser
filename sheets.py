@@ -1,55 +1,120 @@
+import hashlib
+import json
 import os
+import re
+from datetime import date, timedelta
+from pathlib import Path
+
 import gspread
-from dotenv import load_dotenv
+from google.oauth2 import service_account
+from gspread.utils import DateTimeOption, ValueRenderOption
 
-load_dotenv()
+from semesters import COLORS, KINDS, SHEETS, Semester
+from settings import DATA_DIR, write_private_file
 
-CREDENTIALS_FILE = os.getenv("GOOGLE_CREDENTIALS_FILE", "google_credentials.json")
-SHEET_ID = os.getenv("GOOGLE_SHEET_ID")
-
-
-def get_spreadsheet():
-    if not os.path.exists(CREDENTIALS_FILE):
-        raise FileNotFoundError(f"Файл ключа {CREDENTIALS_FILE} не найден в корне проекта!")
-    client = gspread.service_account(filename=CREDENTIALS_FILE)
-    return client.open_by_key(SHEET_ID)
+CONFIG = DATA_DIR / "google-sheets.json"
+SHEET_ID = os.getenv("GOOGLE_SHEET_ID") or ""
+CREDENTIALS_FILE = Path(os.getenv("GOOGLE_CREDENTIALS_FILE") or "google_credentials.json")
+ID_PATTERN = r"[A-Za-z0-9_-]{10,}"
 
 
-def smart_update_sheet(sheet_title: str, headers: list, new_rows: list, updated_dates: set):
-    """
-    Пакетное обновление листа без дублей и с сохранением истории:
-    - Читает текущие строки.
-    - Оставляет только те, чьи даты НЕ входили в интервал синхронизации.
-    - Добавляет новые строки и отправляет всё в таблицу за 1 запрос.
-    """
-    wb = get_spreadsheet()
+def configured() -> bool:
+    if CONFIG.is_file():
+        try:
+            return not json.loads(CONFIG.read_text(encoding="utf-8")).get("disabled", False)
+        except (OSError, ValueError, AttributeError):
+            return True
+    return bool(re.fullmatch(ID_PATTERN, SHEET_ID) and SHEET_ID != "your_google_sheet_id_here")
+
+
+def disable():
+    write_private_file(CONFIG, '{"disabled":true}')
+
+
+def save_config(sheet: str, contents: bytes):
+    match = re.fullmatch(r"https://docs\.google\.com/spreadsheets/d/(" + ID_PATTERN + r")(?:[/?#].*)?", sheet.strip())
+    sheet_id = match[1] if match else sheet.strip()
+    if not re.fullmatch(ID_PATTERN, sheet_id):
+        raise ValueError("Укажите ссылку на Google Таблицу или её ID.")
     try:
-        ws = wb.worksheet(sheet_title)
-    except gspread.exceptions.WorksheetNotFound:
-        ws = wb.add_worksheet(title=sheet_title, rows="1000", cols="20")
+        credentials = json.loads(contents)
+        if not isinstance(credentials, dict) or credentials.get("type") != "service_account":
+            raise ValueError()
+        service_account.Credentials.from_service_account_info(credentials)
+    except (ValueError, TypeError, UnicodeError) as exc:
+        raise ValueError("Загрузите JSON-ключ сервисного аккаунта Google.") from exc
+    write_private_file(CONFIG, json.dumps({"sheet_id": sheet_id, "credentials": credentials}))
 
-    existing_values = ws.get_all_values()
-    kept_rows = []
 
-    # Если в таблице уже были данные, сохраняем строки вне обновляемого диапазона дат
-    if len(existing_values) > 1:
-        date_col_idx = headers.index("Дата")
-        for row in existing_values[1:]:
-            if len(row) > date_col_idx and row[date_col_idx] not in updated_dates:
-                kept_rows.append(row)
+def configuration_revision() -> str:
+    data = CONFIG.read_bytes() if CONFIG.is_file() else SHEET_ID.encode() + CREDENTIALS_FILE.read_bytes()
+    return hashlib.sha256(data).hexdigest()
 
-    combined_rows = kept_rows + new_rows
 
-    # Сортировка: Дата -> Номер пары
-    date_idx = headers.index("Дата")
-    slot_idx = headers.index("№ пары")
+def _spreadsheet():
+    if CONFIG.is_file():
+        config = json.loads(CONFIG.read_text(encoding="utf-8"))
+        client = gspread.service_account_from_dict(config["credentials"])
+        sheet_id = config["sheet_id"]
+    else:
+        client = gspread.service_account(filename=str(CREDENTIALS_FILE))
+        sheet_id = SHEET_ID
+    client.set_timeout((10, 185))
+    return client.open_by_key(sheet_id)
 
-    def sort_key(r):
-        return (r[date_idx] if len(r) > date_idx else "", r[slot_idx] if len(r) > slot_idx else "")
 
-    combined_rows.sort(key=sort_key)
+def _cell(value):
+    if isinstance(value, bool):
+        return {"userEnteredValue": {"boolValue": value}}
+    if isinstance(value, (int, float)):
+        return {"userEnteredValue": {"numberValue": value}}
+    return {"userEnteredValue": {"stringValue": str(value or "")}}
 
-    # Очистка и запись единым пакетом (экономит квоту Google API)
-    ws.clear()
-    ws.update([headers] + combined_rows, value_input_option="USER_ENTERED")
-    ws.freeze(rows=1)
+
+def _date_text(value):
+    if isinstance(value, (int, float)) and 1 <= value < 2958466:
+        return (date(1899, 12, 30) + timedelta(days=int(value))).isoformat()
+    return str(value)
+
+
+def publish_google(semesters: list[Semester]):
+    spreadsheet = _spreadsheet()
+    periods = [(semester.start.isoformat(), semester.end.isoformat()) for semester in semesters]
+    requests = []
+    for kind in KINDS:
+        title, headers = SHEETS[kind]
+        try:
+            sheet = spreadsheet.worksheet(title)
+        except gspread.exceptions.WorksheetNotFound:
+            sheet = spreadsheet.add_worksheet(title=title, rows=1000, cols=len(headers))
+        previous = sheet.get_all_values(value_render_option=ValueRenderOption.unformatted,
+                                        date_time_render_option=DateTimeOption.serial_number)
+        rows = []
+        width = len(headers)
+        for row in previous[1:]:
+            if len(row) < 3 or not row[2] or (len(row) >= width and row[width - 1] in COLORS):
+                continue
+            when = _date_text(row[2])
+            if not any(start <= when <= end for start, end in periods):
+                rows.append([*row[:2], when, *row[3:width]])
+        for semester in semesters:
+            rows.extend(semester.rows(kind))
+        rows.sort(key=lambda row: (row[2], row[1], str(row[4]) if len(row) > 4 else ""))
+        rows.insert(0, headers)
+        height = max(len(previous), len(rows))
+        requests.extend([
+            {"updateSheetProperties": {
+                "properties": {"sheetId": sheet.id, "gridProperties": {
+                    "rowCount": max(sheet.row_count, height), "columnCount": max(sheet.col_count, width),
+                    "frozenRowCount": 1,
+                }},
+                "fields": "gridProperties.rowCount,gridProperties.columnCount,gridProperties.frozenRowCount",
+            }},
+            {"updateCells": {
+                "range": {"sheetId": sheet.id, "startRowIndex": 0, "endRowIndex": height,
+                          "startColumnIndex": 0, "endColumnIndex": width},
+                "rows": [{"values": [_cell(value) for value in row]} for row in rows],
+                "fields": "userEnteredValue",
+            }},
+        ])
+    spreadsheet.batch_update({"requests": requests})
