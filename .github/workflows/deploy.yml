@@ -22,8 +22,8 @@ jobs:
             cd ${{ secrets.PROJECT_PATH }}
             
             # Подтягиваем свежие коммиты
-            git fetch origin main
-            git reset --hard origin/main
+            git fetch origin master
+            git reset --hard origin/master
             
             # Пересобираем и перезапускаем контейнер
             docker compose up -d --build
