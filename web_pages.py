@@ -383,17 +383,15 @@ def _lesson_card(row, kind):
 </article>"""
 
 
-def _calendar_dialog(request, kind, name, signed_in):
+def _calendar_dialog(request, kind, name):
     collection = calendar_export.calendar_id(kind, name)
     url = f"{caldav_root(request)}/{calendar_export.CALDAV_USER}/{collection}/"
-    credentials = '<p><a href="/admin?section=integrations">Логин и пароль CalDAV</a></p>' if signed_in else ""
     return f"""
 <dialog id="schedule-calendar" class="card schedule-dialog" aria-labelledby="calendar-title">
     <form method="dialog" class="bar"><h2 id="calendar-title">Подключить календарь</h2><button class="quiet">Закрыть</button></form>
     <p><strong>{e(name)}</strong></p>
-    <p class="muted">Добавьте этот адрес в календарном приложении как календарь CalDAV.</p>
+    <p class="muted">Используйте адрес для подписки на расписание. Логин и пароль для чтения не нужны.</p>
     {_caldav_field("collection", "Адрес календаря", url)}
-    {credentials}
     <p id="copy-feedback" class="copy-feedback" role="status"></p>
 </dialog>
 <script>{admin_theme.COPY_FIELDS}{schedule_theme.CALENDAR}</script>"""
@@ -420,7 +418,7 @@ def schedule_page(request, semesters, semester_id, entity, week, signed_in, logi
     calendar_dialog = ""
     if name and RADICALE_URL:
         calendar_button = '<button class="quiet" type="button" id="open-calendar">Подключить календарь</button>'
-        calendar_dialog = _calendar_dialog(request, kind, name, signed_in)
+        calendar_dialog = _calendar_dialog(request, kind, name)
     header = f'<header class="bar"><h1>Расписание</h1>{calendar_button}</header>{progress}'
     options = "".join(
         f'<optgroup label="{label}">' + "".join(

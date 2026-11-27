@@ -1,0 +1,19 @@
+[root]
+user = schedule
+collection =
+permissions = R
+
+[owner]
+user = schedule
+collection = schedule
+permissions = RW
+
+[owner-calendars]
+user = schedule
+collection = schedule/[^/]+
+permissions = rw
+
+[public-schedule]
+user = ^$
+collection = schedule/(groups|teachers)-[0-9a-f]{{24}}
+permissions = r

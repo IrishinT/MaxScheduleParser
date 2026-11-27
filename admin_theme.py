@@ -114,8 +114,10 @@ async function copyField(event) {
         buffer.value = input.value;
         buffer.readOnly = true;
         buffer.className = 'copy-buffer';
-        document.body.append(buffer);
+        (button.closest('dialog[open]') || document.body).append(buffer);
+        buffer.focus();
         buffer.select();
+        buffer.setSelectionRange(0, buffer.value.length);
         try {
             copied = document.execCommand('copy');
         } catch {
@@ -126,7 +128,7 @@ async function copyField(event) {
         }
     }
     feedback.toggleAttribute('data-error', !copied);
-    feedback.textContent = copied ? input.labels[0].textContent + ' скопирован.' : 'Браузер не разрешил копирование.';
+    feedback.textContent = copied ? 'Скопировано.' : 'Не удалось скопировать. Выделите значение и скопируйте вручную.';
 }
 document.querySelectorAll('[data-copy]').forEach(button => button.addEventListener('click', copyField));
 """

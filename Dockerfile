@@ -8,7 +8,7 @@ WORKDIR /app
 
 FROM base AS radicale
 RUN pip install --no-cache-dir 'Radicale[bcrypt]==3.5.10' 'bcrypt==4.3.0'
-COPY radicale_server.py radicale.ini ./
+COPY radicale_server.py radicale.ini radicale.rights ./
 EXPOSE 5232
 CMD ["python", "radicale_server.py"]
 
